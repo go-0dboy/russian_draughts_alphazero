@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+from dataset_format import HEADER_SIZE
+from replay_split import window, split_shards, shard_identity, identity_text
 import math
 import os
 import random
@@ -20,7 +22,7 @@ from model_io import MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
 
 CHECKPOINT_FORMAT = 2
-SPLIT_SCHEMA = "stable-shard-hash-v1"
+SPLIT_SCHEMA = "payload-blake2-v2"
 
 
 def policy_loss(logits, visits, owners, policy_valid):
@@ -82,7 +84,7 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
                 shard.header.model_family,
                 shard.header.model_version,
                 shard.header.payload_crc32,
-                path.stat().st_mtime_ns,
+                hashlib.sha256(shard._mmap[HEADER_SIZE:]).hexdigest(),
             ))
     if not info:
         raise SystemExit("no replay shards remain after filtering")
@@ -90,57 +92,9 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
     if len(families) != 1:
         raise SystemExit(f"mixed model families in replay input: {sorted(families)}")
 
-    info.sort(key=lambda x: (x[6], str(x[0])))
-    if replay_window_shards > 0 and len(info) > replay_window_shards:
-        info = info[-replay_window_shards:]
-    return info
-
-
-def shard_identity(x):
-    # Logical game identity uses the trailing run/worker/file path components,
-    # so moving the whole project does not change the split while two distinct
-    # games with identical payload bytes still remain distinct samples.
-    path = Path(x[0])
-    logical = "/".join(path.parts[-3:]) if len(path.parts) >= 3 else path.name
-    return (logical, int(x[3]), int(x[4]), int(x[5]), int(x[1]), int(x[2]))
-
-
-def identity_text(identity) -> str:
-    logical, family, version, crc, samples, policies = identity
-    return f"{logical}|{family:016x}:{version}:{crc:08x}:{samples}:{policies}"
-
-
-def split_score(identity, seed: int) -> int:
-    h = hashlib.blake2b(digest_size=8, person=b"rdzsplit1")
-    h.update(int(seed & 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"))
-    h.update(identity_text(identity).encode("ascii"))
-    return int.from_bytes(h.digest(), "little")
-
-
-def split_shards(info, val_fraction: float, seed: int):
-    if len(info) < 2 or val_fraction <= 0.0:
-        return list(info), []
-
-    threshold = int(val_fraction * (1 << 64))
-    ranked = [(split_score(shard_identity(x), seed), x) for x in info]
-    train = [x for score, x in ranked if score >= threshold]
-    val = [x for score, x in ranked if score < threshold]
-
-    # Keep both sides non-empty for small replay windows while preserving a
-    # stable deterministic choice. Adding unrelated shards does not move any
-    # existing shard between train and validation.
-    if not val:
-        _score, chosen = min(ranked, key=lambda item: item[0])
-        train.remove(chosen)
-        val.append(chosen)
-    elif not train:
-        _score, chosen = max(ranked, key=lambda item: item[0])
-        val.remove(chosen)
-        train.append(chosen)
-
-    train.sort(key=lambda x: identity_text(shard_identity(x)))
-    val.sort(key=lambda x: identity_text(shard_identity(x)))
-    return train, val
+    if families != {MODEL_FAMILY}:
+        raise SystemExit("unsupported replay model family")
+    return window(info, replay_window_shards)
 
 
 def replay_manifest(info):
@@ -336,8 +290,7 @@ def checkpoint_common(
 
 def validate_resume_replay(obj, manifest, train_manifest, val_manifest, split_seed):
     if int(obj.get("checkpoint_format", 0)) < CHECKPOINT_FORMAT:
-        print("WARNING: legacy checkpoint has no exact replay manifest; exact resume verification unavailable")
-        return
+        raise SystemExit("Legacy checkpoint lacks a verified split. Use --init-rdnn for a new run.")
     if obj.get("split_schema") != SPLIT_SCHEMA or int(obj.get("split_seed", -1)) != int(split_seed):
         raise SystemExit("resume checkpoint uses a different replay split schema/seed")
     checks = (
@@ -370,6 +323,7 @@ def main():
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--split-seed", type=int, default=20260922)
     ap.add_argument("--seed", type=int, default=20260922)
     ap.add_argument("--init-rdnn", help="parent .rdnn; starts fresh optimizer state")
     ap.add_argument("--resume", help="resume interrupted training of the SAME target version")
@@ -404,7 +358,9 @@ def main():
 
     replay_paths = expand_inputs(args.dataset)
     info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
-    train_info, val_info = split_shards(info, args.val_fraction, args.seed)
+    train_info, val_info = split_shards(info, args.val_fraction, args.split_seed)
+    if not train_info or (args.val_fraction and not val_info):
+        raise SystemExit("Empty train/validation partition. Add more games or explicitly use --val-fraction 0 for smoke tests.")
     versions = sorted({x[4] for x in info})
     total_samples = sum(x[1] for x in info)
     total_policies = sum(x[2] for x in info)
@@ -447,7 +403,9 @@ def main():
             best_epoch = int(obj.get("best_epoch", 0))
             run_id = str(obj.get("run_id") or run_id)
             parent_run_id = obj.get("parent_run_id")
-            validate_resume_replay(obj, manifest, train_manifest, val_manifest, args.seed)
+            if obj.get("seed") != args.seed:
+                raise SystemExit("resume training seed mismatch")
+            validate_resume_replay(obj, manifest, train_manifest, val_manifest, args.split_seed)
             if "best_model" in obj:
                 best_model_state = obj["best_model"]
             else:
@@ -592,7 +550,7 @@ def main():
                 best_metric=best_metric,
                 best_epoch=best_epoch,
                 best_model=best_model_state,
-                split_seed=args.seed,
+                split_seed=args.split_seed,
             )
             latest_obj = dict(common)
             latest_obj["checkpoint_kind"] = "latest"

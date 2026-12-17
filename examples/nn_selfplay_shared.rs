@@ -558,4 +558,9 @@ fn main() {
     }
     println!("  Средняя загрузка SIMD-пакета: {batch_fill:.1}%.");
 
+    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{}}}",
+        total.published_shards, total.errors, total.truncated, total.adjudication);
+    if total.errors > 0 || total.published_shards == 0 {
+        std::process::exit(1);
+    }
 }

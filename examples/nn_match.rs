@@ -378,9 +378,15 @@ fn main() {
     let mut completed_pairs = 0u32;
     let mut pair_score_sum = 0.0f64;
 
+    let mut pentanomial = [0u32; 5];
     for result in &pair_results {
+        let missing = result.games.iter().filter(|g| matches!(g, ArenaOutcome::Aborted)).count();
+        if missing > 0 {
+            aborted += missing as u32;
+            continue;
+        }
         let mut pair_score = 0.0f64;
-        let mut pair_complete = true;
+
         for &outcome in &result.games {
             match outcome {
                 ArenaOutcome::AWin => {
@@ -392,13 +398,11 @@ fn main() {
                     draws += 1;
                     pair_score += 0.5;
                 }
-                ArenaOutcome::Aborted => {
-                    aborted += 1;
-                    pair_complete = false;
-                }
+                ArenaOutcome::Aborted => unreachable!(),
             }
         }
-        if pair_complete {
+        {
+            pentanomial[(pair_score * 2.0) as usize] += 1;
             completed_pairs += 1;
             pair_score_sum += pair_score * 0.5;
         }
@@ -421,28 +425,16 @@ fn main() {
     println!("Параллельных пар   : {pair_workers}");
     println!("Парных партий      : {}", game_pairs * 2);
     println!("Победы A / ничьи / победы B: {a_wins} / {draws} / {b_wins}");
+    println!("Pentanomial: {pentanomial:?}");
     println!("Прервано           : {aborted}");
     println!("Checksum результатов: 0x{checksum:016x}");
     if completed_pairs != 0 {
         let n = completed_pairs as f64;
         let mean = pair_score_sum / n;
-        // Wilson-style interval over paired scores. Pair scores are bounded in
-        // [0,1] and may be fractional because of draws. Unlike the old normal
-        // interval this never degenerates to [1,1] after a finite perfect run.
-        let z = 1.959963984540054f64;
-        let z2 = z * z;
-        let denom = 1.0 + z2 / n;
-        let center = (mean + z2 / (2.0 * n)) / denom;
-        let half = z
-            * ((mean * (1.0 - mean) / n + z2 / (4.0 * n * n)).max(0.0)).sqrt()
-            / denom;
         println!("Парный счёт A       : {:.3}", mean);
-        println!(
-            "95% интервал Wilson: [{:.3}, {:.3}] ({} полных пар)",
-            (center - half).max(0.0),
-            (center + half).min(1.0),
-            completed_pairs
-        );
+    }
+    if completed_pairs == 0 {
+        std::process::exit(1);
     }
     println!("Общее время        : {:.3} с", started.elapsed().as_secs_f64());
 }
