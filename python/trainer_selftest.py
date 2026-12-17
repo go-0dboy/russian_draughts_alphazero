@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from project_version import print_banner
+from torch_dataset import collate_training
+from train import evaluate, policy_loss, split_shards, shard_identity
+
+print_banner("trainer selftest")
+
+
+def old_policy_loss(logits, visits, ranges):
+    losses = []
+    for start, end, valid in ranges:
+        if not valid or end <= start:
+            continue
+        target = visits[start:end]
+        target = target / target.sum().clamp_min(1.0)
+        losses.append(-(target * F.log_softmax(logits[start:end], dim=0)).sum())
+    return torch.stack(losses).mean() if losses else logits.sum() * 0.0
+
+
+logits_a = torch.tensor([0.2, -0.1, 0.5, 1.0, 0.0, -0.3], dtype=torch.float64, requires_grad=True)
+visits = torch.tensor([1.0, 2.0, 3.0, 5.0, 1.0, 4.0], dtype=torch.float64)
+owners = torch.tensor([0, 0, 0, 1, 1, 2], dtype=torch.long)
+valid = torch.tensor([True, True, True], dtype=torch.bool)
+ranges = [(0, 3, True), (3, 5, True), (5, 6, True)]
+new = policy_loss(logits_a, visits, owners, valid)
+new.backward()
+new_grad = logits_a.grad.detach().clone()
+
+logits_b = logits_a.detach().clone().requires_grad_(True)
+old = old_policy_loss(logits_b, visits, ranges)
+old.backward()
+old_grad = logits_b.grad.detach().clone()
+
+if not torch.allclose(new.detach(), old.detach(), atol=1e-12, rtol=1e-12):
+    raise SystemExit(f"policy loss mismatch: new={new.item()} old={old.item()}")
+if not torch.allclose(new_grad, old_grad, atol=1e-12, rtol=1e-12):
+    raise SystemExit(f"policy gradient mismatch: max={torch.max(torch.abs(new_grad-old_grad)).item()}")
+print("vectorized policy loss: OK")
+print(f"loss={new.item():.12f}, max_grad_diff={torch.max(torch.abs(new_grad-old_grad)).item():.3e}")
+
+
+class DummyModel(torch.nn.Module):
+    def forward(self, states, owners, from_sq, to_sq, capmask, meta):
+        marker = states[:, 0, 0, 0]
+        wdl = torch.stack((marker * 0.7 + 0.2, -marker * 0.3, marker * 0.1 - 0.1), dim=1)
+        if owners.numel():
+            logits = marker.index_select(0, owners) * 0.25 + from_sq.float() * 0.03 - to_sq.float() * 0.02
+        else:
+            logits = torch.empty((0,), dtype=states.dtype, device=states.device)
+        return wdl, logits
+
+
+def make_item(i):
+    state = torch.zeros((41, 8, 8), dtype=torch.float32)
+    state[0, 0, 0] = (i - 17) / 11.0
+    move_count = 1 + (i % 4)
+    moves = []
+    visits = []
+    for m in range(move_count):
+        moves.append((m, (m + i + 1) % 32, np.zeros(32, np.float32), np.zeros(8, np.float32)))
+        visits.append(float((m + 1) * ((i % 3) + 1)))
+    return {
+        "state": state,
+        "value": (-1, 0, 1)[i % 3],
+        "policy_valid": True,
+        "has_draw_claim": False,
+        "claim_visits": 0,
+        "moves": moves,
+        "visits": torch.tensor(visits, dtype=torch.float32),
+    }
+
+
+items = [make_item(i) for i in range(46)]
+
+
+def batches(size):
+    return [collate_training(items[i:i + size]) for i in range(0, len(items), size)]
+
+
+model = DummyModel()
+metrics = [evaluate(model, batches(bs), "cpu") for bs in (1, 7, 32, 64)]
+base = metrics[0]
+for bs, got in zip((1, 7, 32, 64), metrics):
+    for key in ("loss", "value_loss", "policy_loss", "value_acc", "policy_top1"):
+        if not math.isclose(got[key], base[key], rel_tol=1e-7, abs_tol=1e-7):
+            raise SystemExit(f"validation metric depends on batch size {bs}: {key}: {got[key]} != {base[key]}")
+print("validation weighting is batch-size invariant: OK")
+
+# Fake immutable replay metadata: path, samples, policies, family, version, crc, mtime.
+info100 = [
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    for i in range(100)
+]
+train100, val100 = split_shards(info100, 0.10, 123456)
+info110 = info100 + [
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    for i in range(100, 110)
+]
+train110, val110 = split_shards(info110, 0.10, 123456)
+old_membership = {shard_identity(x): "train" for x in train100}
+old_membership.update({shard_identity(x): "val" for x in val100})
+new_membership = {shard_identity(x): "train" for x in train110}
+new_membership.update({shard_identity(x): "val" for x in val110})
+changed = [k for k, v in old_membership.items() if new_membership[k] != v]
+if changed:
+    raise SystemExit(f"stable replay split moved {len(changed)} old shard(s)")
+print("stable replay split survives append: OK")
+
+# Bounded mmap/FD cache regression using tiny valid immutable shards.
+import struct
+import tempfile
+import zlib
+from pathlib import Path
+from torch_dataset import MixedReplayDataset
+from train import validate_best_checkpoint
+
+
+def write_tiny_shard(path: Path, ordinal: int):
+    family = 0x52445A4E4E303031
+    white, black = 0x00000FFF, 0xFFF00000
+    position_key = white | (black << 32)
+    move = 0x0000010C00000000  # initial 8->12 quiet move
+    sample = bytearray(168)
+    sample[0:16] = position_key.to_bytes(16, "little")
+    p = 128
+    struct.pack_into("<BB", sample, p, 1, 1); p += 2
+    struct.pack_into("<H", sample, p, 0); p += 2
+    struct.pack_into("<6B", sample, p, 0, 0, 0, 0, 0, 0); p += 6
+    p += 2
+    struct.pack_into("<Q", sample, p, move); p += 8
+    struct.pack_into("<I", sample, p, 0); p += 4
+    struct.pack_into("<HH", sample, p, 1, 1); p += 4
+    struct.pack_into("<I", sample, p, 0); p += 4
+    struct.pack_into("<f", sample, p, ordinal / 100.0); p += 4
+    struct.pack_into("<b", sample, p, (-1, 0, 1)[ordinal % 3])
+    policy = struct.pack("<QII", move, 31 + ordinal, 0)
+    payload = bytes(sample) + policy
+    crc = zlib.crc32(payload) & 0xFFFF_FFFF
+    header = bytearray(64)
+    header[:8] = b"RDZDATA\0"
+    struct.pack_into("<5H", header, 8, 1, 64, 168, 16, 8)
+    struct.pack_into("<5I", header, 20, 1, 1, crc, 1, 1)
+    struct.pack_into("<2Q", header, 40, family, 3)
+    path.write_bytes(bytes(header) + payload)
+
+
+with tempfile.TemporaryDirectory(prefix="rdz-lru-") as td:
+    paths = []
+    for i in range(7):
+        p = Path(td) / f"game_{i:03}.rdz"
+        write_tiny_shard(p, i)
+        paths.append(p)
+    ds = MixedReplayDataset(paths, max_open_shards=2, prevalidated=False)
+    for i in range(len(ds)):
+        _ = ds[i]
+        if ds.open_shards > 2:
+            raise SystemExit(f"replay mmap cache exceeded limit: {ds.open_shards}")
+    ds.close()
+print("bounded replay mmap/FD cache: OK")
+
+if not validate_best_checkpoint(
+    {"checkpoint_kind": "best", "run_id": "run-a", "model_version": 4, "epoch": 7},
+    "run-a", 4, 7,
+):
+    raise SystemExit("valid best checkpoint lineage rejected")
+if validate_best_checkpoint(
+    {"checkpoint_kind": "best", "run_id": "FOREIGN", "model_version": 4, "epoch": 7},
+    "run-a", 4, 7,
+):
+    raise SystemExit("foreign best checkpoint lineage accepted")
+print("checkpoint lineage guard: OK")

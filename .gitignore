@@ -1,0 +1,18 @@
+# Build and local training state (not source artifacts)
+/target/
+/.venv/
+/venv/
+**/__pycache__/
+*.py[cod]
+/.updates/
+/replay*/
+/models/*
+!/models/bootstrap_v1.rdnn
+!/models/bootstrap_a2_v1.rdnn
+*.rdz
+*.pt
+*.pth
+*.ckpt
+.env
+.env.*
+.DS_Store

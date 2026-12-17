@@ -1,0 +1,16 @@
+[package]
+name = "russian_draughts_engine"
+version = "0.19.2"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "High-throughput Russian draughts AlphaZero engine with bitboard move generation and batched neural MCTS"
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false

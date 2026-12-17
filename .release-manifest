@@ -1,0 +1,13 @@
+# Top-level paths owned by a release and replaced by update.sh.
+# User/runtime state such as models/, replay/, target/, .git/ and .updates/
+# is deliberately not listed and therefore survives updates.
+Cargo.toml
+src
+tests
+examples
+python
+README.md
+ARCHITECTURE.md
+TRAINING_FORMAT.md
+CODE_REVIEW_v0.19.2.md
+update.sh

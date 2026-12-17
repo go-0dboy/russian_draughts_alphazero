@@ -1,0 +1,97 @@
+from __future__ import annotations
+
+import math
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+INPUT_PLANES = 41
+CHANNELS = 64
+RESIDUAL_BLOCKS = 6
+VALUE_HIDDEN = 64
+POLICY_HIDDEN = 64
+POLICY_FEATURES = 360
+
+PLAYABLE_CELLS = []
+for sq in range(32):
+    rank = sq // 4
+    pos = sq & 3
+    file = pos * 2 + (rank & 1)
+    PLAYABLE_CELLS.append(rank * 8 + file)
+PLAYABLE_CELLS = torch.tensor(PLAYABLE_CELLS, dtype=torch.long)
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, channels: int = CHANNELS):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, 3, padding=1, bias=True)
+        self.conv2 = nn.Conv2d(channels, channels, 3, padding=1, bias=True)
+
+    def forward(self, x):
+        y = F.relu(self.conv1(x))
+        y = self.conv2(y)
+        return F.relu(x + y)
+
+
+class RussianDraughtsNet(nn.Module):
+    """Medium exact-legal-move AlphaZero network (~0.5M parameters).
+
+    The policy head never assumes `from -> to` uniquely identifies a Russian
+    draughts move. It scores each generated full move from source/destination,
+    exact capture mask and cached move metadata.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.stem = nn.Conv2d(INPUT_PLANES, CHANNELS, 3, padding=1, bias=True)
+        self.blocks = nn.ModuleList([ResidualBlock() for _ in range(RESIDUAL_BLOCKS)])
+        self.value_fc1 = nn.Linear(CHANNELS, VALUE_HIDDEN)
+        self.value_fc2 = nn.Linear(VALUE_HIDDEN, 3)
+        self.policy_fc1 = nn.Linear(POLICY_FEATURES, POLICY_HIDDEN)
+        self.policy_fc2 = nn.Linear(POLICY_HIDDEN, 1)
+
+    def trunk(self, states):
+        x = F.relu(self.stem(states))
+        for block in self.blocks:
+            x = block(x)
+        return x
+
+    def forward(self, states, owners, from_sq, to_sq, capmask, meta):
+        feat = self.trunk(states)
+        cells = PLAYABLE_CELLS.to(feat.device)
+        flat = feat.flatten(2)  # [B,C,64]
+        playable = flat.index_select(2, cells)  # [B,C,32]
+        global_feat = playable.mean(dim=2)
+        value_logits = self.value_fc2(F.relu(self.value_fc1(global_feat)))
+
+        if owners.numel() == 0:
+            return value_logits, feat.new_empty((0,))
+
+        move_playable = playable.index_select(0, owners)  # [M,C,32]
+        gather_from = from_sq.view(-1, 1, 1).expand(-1, CHANNELS, 1)
+        gather_to = to_sq.view(-1, 1, 1).expand(-1, CHANNELS, 1)
+        from_feat = move_playable.gather(2, gather_from).squeeze(2)
+        to_feat = move_playable.gather(2, gather_to).squeeze(2)
+        cap_count = capmask.sum(dim=1, keepdim=True).clamp_min(1.0)
+        captured_feat = (move_playable * capmask.unsqueeze(1)).sum(dim=2) / cap_count
+        move_global = global_feat.index_select(0, owners)
+        from_1h = F.one_hot(from_sq, 32).to(feat.dtype)
+        to_1h = F.one_hot(to_sq, 32).to(feat.dtype)
+        policy_features = torch.cat(
+            [move_global, from_feat, to_feat, captured_feat, from_1h, to_1h, capmask, meta],
+            dim=1,
+        )
+        assert policy_features.shape[1] == POLICY_FEATURES
+        policy_logits = self.policy_fc2(F.relu(self.policy_fc1(policy_features))).squeeze(1)
+        return value_logits, policy_logits
+
+
+def initialize_bootstrap(model: nn.Module, seed: int = 20260922) -> None:
+    torch.manual_seed(seed)
+    for module in model.modules():
+        if isinstance(module, (nn.Conv2d, nn.Linear)):
+            nn.init.kaiming_uniform_(module.weight, a=math.sqrt(5))
+            if module.bias is not None:
+                fan_in, _ = nn.init._calculate_fan_in_and_fan_out(module.weight)
+                bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+                nn.init.uniform_(module.bias, -bound, bound)
