@@ -1,0 +1,27 @@
+name: Engine checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --all-targets
+      - run: cargo run --release --example perft -- 10 | grep -E 'Узлов +: 22449922$'
+      - run: cargo run --release --example nn_smoke
+  trainer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install numpy==2.2.6
+          pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+          cd python
+          python selftest.py
+          python trainer_selftest.py
