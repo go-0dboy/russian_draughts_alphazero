@@ -1,4 +1,6 @@
-# Russian Draughts Engine v0.19.2
+# Russian Draughts AlphaZero v0.20.0
+
+[Проверки, перенос данных и запуск на Tesla P100](SERVER.md). Ниже сохранена история предыдущих версий.
 
 
 
