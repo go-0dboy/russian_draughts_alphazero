@@ -29,6 +29,7 @@ jobs:
           pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           cargo run --example nn_smoke > /tmp/nn.txt
           python python/check_network.py /tmp/nn.txt
+          cargo run --release --example nn_python_smoke
           cd python
           python test_split.py
           python selftest.py

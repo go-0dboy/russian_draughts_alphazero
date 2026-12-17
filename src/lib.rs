@@ -16,6 +16,7 @@ pub mod selfplay;
 pub mod dataset;
 pub mod nn;
 pub mod shared_inference;
+pub mod python_inference;
 pub mod version;
 
 pub use version::{ENGINE_ID, ENGINE_NAME, ENGINE_PACKAGE, ENGINE_VERSION};

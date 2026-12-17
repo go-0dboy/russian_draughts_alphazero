@@ -1,0 +1,13 @@
+FROM rust:1.85-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml .
+COPY src/ src/
+COPY examples/ examples/
+RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke
+FROM draughts-p100:0.20
+WORKDIR /app
+COPY Cargo.toml .
+COPY python/ python/
+COPY --from=build /src/target/release/examples/nn_selfplay_shared /usr/local/bin/nn_selfplay_shared
+COPY --from=build /src/target/release/examples/nn_python_smoke /usr/local/bin/nn_python_smoke
+CMD ["nn_python_smoke"]
