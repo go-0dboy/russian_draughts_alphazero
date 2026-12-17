@@ -1,10 +1,10 @@
 # v0.20.0 — проверка сервера
 
 Rust выполняет MCTS, self-play и арену на CPU. Python поддерживает обучение на CUDA.
-Для тестов с крупными локальными массивами задайте стек тестовых потоков в 16 МиБ.
+Четыре больших буфера CpuNetwork выделяются в куче при создании сети и повторно используются.
 
 ```bash
-RUST_MIN_STACK=16777216 cargo test --all-targets
+cargo test --all-targets
 cargo run --release --example perft -- 10
 ```
 

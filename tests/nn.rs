@@ -459,3 +459,8 @@ fn cpu_network_batch_size_sequence_does_not_leak_stale_lanes() {
         }
     }
 }
+
+#[test]
+fn network_workspace_does_not_live_on_thread_stack() {
+    assert!(std::mem::size_of::<CpuNetwork<'static>>() < 64 * 1024);
+}

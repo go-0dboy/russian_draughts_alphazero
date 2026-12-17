@@ -1,5 +1,9 @@
 name: Engine checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -8,7 +12,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
-      - run: RUST_MIN_STACK=16777216 cargo test --all-targets
+      - run: cargo test --all-targets
       - run: |
           cargo run --release --example perft -- 10 | grep -E 'Узлов +: 22449922$'
       - run: cargo run --release --example nn_smoke

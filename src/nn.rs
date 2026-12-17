@@ -1071,10 +1071,10 @@ pub struct CpuNetwork<'a> {
     identity_residual_blocks: [bool; NN_RESIDUAL_BLOCKS],
     paired_output_compression_available: bool,
     paired_output_compression_enabled: bool,
-    input: [f32; INPUT_FEATURES * NN_CPU_BATCH],
-    feat_a: [f32; TRUNK_FEATURES * NN_CPU_BATCH],
-    feat_b: [f32; TRUNK_FEATURES * NN_CPU_BATCH],
-    feat_c: [f32; TRUNK_FEATURES * NN_CPU_BATCH],
+    input: Box<[f32; INPUT_FEATURES * NN_CPU_BATCH]>,
+    feat_a: Box<[f32; TRUNK_FEATURES * NN_CPU_BATCH]>,
+    feat_b: Box<[f32; TRUNK_FEATURES * NN_CPU_BATCH]>,
+    feat_c: Box<[f32; TRUNK_FEATURES * NN_CPU_BATCH]>,
     global: [f32; NN_CHANNELS * NN_CPU_BATCH],
     value_hidden: [f32; NN_VALUE_HIDDEN * NN_CPU_BATCH],
     value_logits: [f32; 3 * NN_CPU_BATCH],
@@ -1184,10 +1184,10 @@ impl<'a> CpuNetwork<'a> {
             identity_residual_blocks,
             paired_output_compression_available,
             paired_output_compression_enabled: paired_output_compression_available,
-            input: [0.0; INPUT_FEATURES * NN_CPU_BATCH],
-            feat_a: [0.0; TRUNK_FEATURES * NN_CPU_BATCH],
-            feat_b: [0.0; TRUNK_FEATURES * NN_CPU_BATCH],
-            feat_c: [0.0; TRUNK_FEATURES * NN_CPU_BATCH],
+            input: vec![0.0; INPUT_FEATURES * NN_CPU_BATCH].into_boxed_slice().try_into().expect("fixed NN workspace size"),
+            feat_a: vec![0.0; TRUNK_FEATURES * NN_CPU_BATCH].into_boxed_slice().try_into().expect("fixed NN workspace size"),
+            feat_b: vec![0.0; TRUNK_FEATURES * NN_CPU_BATCH].into_boxed_slice().try_into().expect("fixed NN workspace size"),
+            feat_c: vec![0.0; TRUNK_FEATURES * NN_CPU_BATCH].into_boxed_slice().try_into().expect("fixed NN workspace size"),
             global: [0.0; NN_CHANNELS * NN_CPU_BATCH],
             value_hidden: [0.0; NN_VALUE_HIDDEN * NN_CPU_BATCH],
             value_logits: [0.0; 3 * NN_CPU_BATCH],
@@ -1247,9 +1247,9 @@ impl<'a> CpuNetwork<'a> {
 
         conv3x3_batch(
             self.backend,
-            &self.input,
+            &self.input[..],
             NN_INPUT_PLANES,
-            &mut self.feat_a,
+            &mut self.feat_a[..],
             NN_CHANNELS,
             &self.weights[STEM_W..STEM_W + STEM_W_LEN],
             &self.weights[STEM_B..STEM_B + STEM_B_LEN],
@@ -1274,7 +1274,7 @@ impl<'a> CpuNetwork<'a> {
 
             // Even block: A -> B -> C + A.
             if even_identity {
-                self.feat_c.copy_from_slice(&self.feat_a);
+                self.feat_c.copy_from_slice(&self.feat_a[..]);
             } else {
                 let base0 = RES_BASE + block * RES_BLOCK_LEN;
                 let c1w0 = base0;
@@ -1283,9 +1283,9 @@ impl<'a> CpuNetwork<'a> {
                 let c2b0 = c2w0 + RES_CONV_W_LEN;
                 conv3x3_batch(
                     self.backend,
-                    &self.feat_a,
+                    &self.feat_a[..],
                     NN_CHANNELS,
-                    &mut self.feat_b,
+                    &mut self.feat_b[..],
                     NN_CHANNELS,
                     &self.weights[c1w0..c1w0 + RES_CONV_W_LEN],
                     &self.weights[c1b0..c1b0 + RES_CONV_B_LEN],
@@ -1296,14 +1296,14 @@ impl<'a> CpuNetwork<'a> {
                 );
                 conv3x3_batch(
                     self.backend,
-                    &self.feat_b,
+                    &self.feat_b[..],
                     NN_CHANNELS,
-                    &mut self.feat_c,
+                    &mut self.feat_c[..],
                     NN_CHANNELS,
                     &self.weights[c2w0..c2w0 + RES_CONV_W_LEN],
                     &self.weights[c2b0..c2b0 + RES_CONV_B_LEN],
                     false,
-                    Some(&self.feat_a),
+                    Some(&self.feat_a[..]),
                     requests.len(),
                     out_channel_step,
                 );
@@ -1312,7 +1312,7 @@ impl<'a> CpuNetwork<'a> {
 
             // Odd block: C -> B -> A + C.
             if odd_identity {
-                self.feat_a.copy_from_slice(&self.feat_c);
+                self.feat_a.copy_from_slice(&self.feat_c[..]);
             } else {
                 let base1 = RES_BASE + block * RES_BLOCK_LEN;
                 let c1w1 = base1;
@@ -1321,9 +1321,9 @@ impl<'a> CpuNetwork<'a> {
                 let c2b1 = c2w1 + RES_CONV_W_LEN;
                 conv3x3_batch(
                     self.backend,
-                    &self.feat_c,
+                    &self.feat_c[..],
                     NN_CHANNELS,
-                    &mut self.feat_b,
+                    &mut self.feat_b[..],
                     NN_CHANNELS,
                     &self.weights[c1w1..c1w1 + RES_CONV_W_LEN],
                     &self.weights[c1b1..c1b1 + RES_CONV_B_LEN],
@@ -1334,14 +1334,14 @@ impl<'a> CpuNetwork<'a> {
                 );
                 conv3x3_batch(
                     self.backend,
-                    &self.feat_b,
+                    &self.feat_b[..],
                     NN_CHANNELS,
-                    &mut self.feat_a,
+                    &mut self.feat_a[..],
                     NN_CHANNELS,
                     &self.weights[c2w1..c2w1 + RES_CONV_W_LEN],
                     &self.weights[c2b1..c2b1 + RES_CONV_B_LEN],
                     false,
-                    Some(&self.feat_c),
+                    Some(&self.feat_c[..]),
                     requests.len(),
                     out_channel_step,
                 );
