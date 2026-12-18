@@ -1,5 +1,6 @@
 """Sequential Linux self-play/training loop. Use only trusted local checkpoints."""
 import argparse
+import math
 import zlib
 from model_io import HEADER_SIZE
 import fcntl
@@ -100,7 +101,7 @@ def cycle(args, home, env):
     state_file = home / "state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
-        if state.get("schema") != 26:
+        if state.get("schema") != 27:
             raise ValueError("unsupported run state; use a fresh data directory")
         if state["config"] != config:
             raise ValueError("settings changed; restore original options")
@@ -112,7 +113,7 @@ def cycle(args, home, env):
         initial = [] if args.bootstrap else ["replay/run_gen001"]
         if initial and not any((data / initial[0]).rglob("*.rdz")):
             raise ValueError("missing gen001 replay")
-        state = dict(schema=26, config=config, latest=start, champion=None if args.bootstrap else 2,
+        state = dict(schema=27, config=config, latest=start, champion=None if args.bootstrap else 2,
                      sha256=digest, replay=initial)
         state["champion_sha256"] = digest if not args.bootstrap else None
         write_json(state_file, state)
@@ -179,14 +180,17 @@ def cycle(args, home, env):
         # Restart interrupted training from the immutable parent, never double-step AdamW.
         cmd = [sys.executable, "-u", ROOT / "python/train.py", *(data / p for p in replay),
                "--model-version", v+1, "--device", args.device, "--epochs", args.epochs,
-               "--batch-size", 256, "--seed", 20261219+v, "--val-fraction", args.validation,
+               "--replay-ratio", args.replay_ratio, "--batch-size", 256, "--seed", 20261219+v, "--val-fraction", args.validation,
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
         cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
         check_space(home, args.reserve)
         execute(cmd, log, env)
         digest = verify(out, best, v+1)
-        state.update(latest=v+1, sha256=digest, replay=replay)
+        budget = torch.load(best, map_location="cpu", weights_only=False)["training_budget"]
+        if not budget or budget["source"] != v or budget["ratio"] != args.replay_ratio:
+            raise ValueError("unexpected training budget")
+        state.update(latest=v+1, sha256=digest, replay=replay, budget=budget)
         if state["champion"] is None:
             state.update(champion=v+1, champion_sha256=digest)
         elif args.every and (v+1-2) % args.every == 0:
@@ -206,6 +210,7 @@ def main():
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     for name, default in dict(games=1000, chunk=250, sims=800, workers=32, epochs=1, window=10000).items():
         p.add_argument("--"+name, type=int, default=default)
+    p.add_argument("--replay-ratio", type=float, default=1.0)
     p.add_argument("--validation", type=float, default=0.1)
     p.add_argument("--minimum", type=float, default=0.9)
     p.add_argument("--arena", default="nn_match")
@@ -214,6 +219,10 @@ def main():
     p.add_argument("--reserve", type=int, default=5)
     p.add_argument("--prune", action="store_true")
     args = p.parse_args()
+    if not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0:
+        p.error("invalid replay ratio")
+    if args.window < args.games:
+        p.error("window must fit a complete fresh generation")
     if args.epochs != 1:
         p.error("auto training uses exactly one epoch per update")
     if args.every < 0 or args.pairs < 1 or args.reserve < 0:
@@ -223,7 +232,7 @@ def main():
             or not 0 <= args.validation < 1):
         p.error("invalid loop configuration")
     args.data = args.data.resolve()
-    home = args.data / ("auto-test" if args.bootstrap else "auto26")
+    home = args.data / ("auto-test" if args.bootstrap else "auto27")
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, AZ_TORCH_DEVICE=args.device, AZ_TORCH_BATCH="256")
     env.pop("AZ_GAME_IDS", None)
