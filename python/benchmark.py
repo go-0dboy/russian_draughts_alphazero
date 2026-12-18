@@ -156,12 +156,54 @@ def evaluate(nn, classic, data, nodes):
                 score=sum(i*n for i, n in enumerate(bins))/(4*count) if count else None)
 
 
+def profile(nn, simulations):
+    tag, best, value, *entries = nn("profile").split()
+    counts = {k: int(v) for k, v in (entry.split("=") for entry in entries)}
+    if (tag != "profile" or len(entries) != len(counts) or best not in counts
+            or min(counts.values()) < 0 or sum(counts.values()) != simulations-1
+            or counts[best] != max(counts.values()) or not -1.00001 <= float(value) <= 1.00001):
+        raise ValueError("invalid search profile")
+    return best, float(value), counts
+
+
+def compare_batches(single, batched, data, simulations):
+    tested = changed = skipped = hits1 = hits8 = 0
+    tv = delta = 0.0
+    for opening, target in data.items():
+        for nn in (single, batched):
+            start(nn, None, opening)
+        if single("status") != "live":
+            skipped += 1
+            continue
+        legal = single("legal").split()[1:]
+        if target not in legal:
+            raise ValueError("illegal reference move")
+        if len(legal) < 2:
+            skipped += 1
+            continue
+        a, va, pa = profile(single, simulations)
+        b, vb, pb = profile(batched, simulations)
+        if pa.keys() != pb.keys() or not set(legal).issubset(pa):
+            raise ValueError("different root actions")
+        tested += 1
+        hits1 += a == target
+        hits8 += b == target
+        changed += a != b
+        tv += sum(abs(pa[m]-pb[m]) for m in pa)/(2*(simulations-1))
+        delta += abs(va-vb)
+    return dict(batches=[1, 8], tested=tested, skipped=skipped, changed=changed,
+                reference_hits=[hits1, hits8], mean_visit_tv=tv/tested if tested else None,
+                mean_abs_value_delta=delta/tested if tested else None)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("corpus", type=Path)
     p.add_argument("model", type=Path)
     p.add_argument("--nn", type=Path, default=Path("target/release/examples/nn_bench"))
-    p.add_argument("--classic", type=Path)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--classic", type=Path)
+    mode.add_argument("--compare-batches", action="store_true")
     p.add_argument("--nodes", type=int, default=100000)
     p.add_argument("--sims", type=int, default=800)
     p.add_argument("--ply", type=int)
@@ -180,7 +222,11 @@ def main():
         if a.classic:
             report.update(classic_sha256=digest(a.classic), nodes=a.nodes)
             classic = stack.enter_context(engine([a.classic.resolve()], "protocol rd-classic/1"))
-        report.update(evaluate(nn, classic, data, a.nodes))
+        if a.compare_batches:
+            single = stack.enter_context(engine([a.nn.resolve(), a.model, str(a.sims), "1"], "ready nn-bench/1"))
+            report.update(compare_batches(single, nn, data, a.sims))
+        else:
+            report.update(evaluate(nn, classic, data, a.nodes))
     print(json.dumps(report, sort_keys=True))
 
 

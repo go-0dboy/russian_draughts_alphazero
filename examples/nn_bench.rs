@@ -38,6 +38,8 @@ fn main() {
         MctsConfig::default(),
     );
 
+    let batch = std::env::args().nth(3).map(|s| s.parse::<usize>().unwrap()).unwrap_or(BATCH);
+    assert!((1..=BATCH).contains(&batch));
     let mut requests = [BatchEvaluationRequest::EMPTY; BATCH];
     let mut wdls = [Wdl::DRAW; BATCH];
     let mut pending = [PendingEvaluation::EMPTY; BATCH];
@@ -46,7 +48,7 @@ fn main() {
     let mut path_nodes = [INVALID_NODE; BATCH * (MAX_SEARCH_DEPTH + 1)];
     let mut path_edges = [INVALID_EDGE; BATCH * MAX_SEARCH_DEPTH];
     let mut workspace = BatchSearchWorkspace::new(
-        &mut requests,
+        &mut requests[..batch],
         &mut wdls,
         &mut pending,
         &mut batch_moves,
@@ -82,10 +84,34 @@ fn main() {
             _ if status != "live" => println!("error finished"),
             "legal" => println!("moves {}", moves[..n].iter().copied().map(spec).collect::<Vec<_>>().join(" ")),
             "claim" if game.threefold_claim_available() => println!("ok"),
-            "go" => {
+            "go" | "profile" => {
                 engine.reset_search_graph();
                 let result = engine.search_batched(&mut game, &mut evaluator, &mut arbiter,
                     simulations, &mut workspace).expect("benchmark search failed");
+                assert_eq!(result.stop_reason, None, "incomplete benchmark search");
+                assert_eq!(result.stats.simulations, simulations);
+                if line == "profile" {
+                    let mut visits = Vec::new();
+                    for index in 0..engine.node(result.root).edge_count as usize {
+                        let edge = engine.root_edge(result.root, index).unwrap();
+                        let name = if edge.is_current_position_draw_claim() {
+                            "claim".to_owned()
+                        } else if edge.is_pre_move_draw_claim() {
+                            format!("claim_move:{}", spec(edge.mv))
+                        } else {
+                            spec(edge.mv)
+                        };
+                        visits.push(format!("{name}={}", edge.visits));
+                    }
+                    let best = match result.decision {
+                        SearchDecision::Move(m) => spec(m),
+                        SearchDecision::ClaimDraw => "claim".to_owned(),
+                        SearchDecision::ClaimDrawByMove(m) => format!("claim_move:{}", spec(m)),
+                        _ => panic!("unexpected terminal"),
+                    };
+                    println!("profile {best} {} {}", result.root_value, visits.join(" "));
+                    continue;
+                }
                 match result.decision {
                     SearchDecision::Move(m) => println!("bestmove {}", spec(m)),
                     SearchDecision::ClaimDraw => println!("claim"),

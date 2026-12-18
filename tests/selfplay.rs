@@ -445,3 +445,64 @@ fn fresh_graph_self_play_keeps_exact_per_root_budget_and_reuses_only_eval_cache(
     // Cross-root reuse is allowed only through the exact evaluation cache.
     assert!(result.stats.eval_cache_hits > 0);
 }
+
+struct SplitPrior;
+
+impl BatchEvaluator for SplitPrior {
+    fn cache_epoch(&self) -> CacheEpoch {
+        CacheEpoch::new(42, 1)
+    }
+
+    fn evaluate_batch(
+        &mut self, requests: &[BatchEvaluationRequest], moves: &[Move],
+        priors: &mut [f32], wdls: &mut [Wdl],
+    ) -> Result<(), EvaluationError> {
+        UniformBatch.evaluate_batch(requests, moves, priors, wdls)?;
+        for req in requests {
+            if req.move_count >= 2 {
+                let a = req.move_offset as usize;
+                let b = a + 1;
+                priors[a..a + req.move_count as usize].fill(0.0);
+                let preferred = if moves[a].order_key() < moves[b].order_key() { a } else { b };
+                priors[preferred] = 0.55;
+                priors[a + b - preferred] = 0.45;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn greedy_selfplay_breaks_visit_ties_by_clean_prior_like_arena() {
+    let mut nodes = [MctsNode::EMPTY; 128];
+    let mut edges = [MctsEdge::EMPTY; 1024];
+    let mut tt = [TtBucket::EMPTY; 64];
+    let mut eval = [EvalBucket::EMPTY; 64];
+    let mut policy_cache = [0.0f32; 2048];
+    let mut scratch = MctsScratch::new();
+    let mut engine = MctsEngine::new(
+        &mut nodes,
+        &mut edges,
+        &mut tt,
+        &mut eval,
+        &mut policy_cache,
+        &mut scratch,
+        MctsConfig::default(),
+    );
+
+    let mut sample_storage = [TrainingSample::EMPTY; 8];
+    let mut target_storage = [PolicyTarget::EMPTY; 64];
+    let mut buffer = SelfPlayBuffer::new(&mut sample_storage, &mut target_storage);
+    let mut game = Game::initial();
+    let mut backend = SplitPrior;
+    let mut evaluator = BatchAsEvaluator::new(&mut backend);
+    run_self_play(&mut engine, &mut game, &mut evaluator, &mut NoAdjudicator, &mut buffer,
+        SelfPlayConfig {
+            simulations_per_move: 3, max_plies: 1, temperature_plies: 0,
+            root_noise_fraction: 0.0, ..SelfPlayConfig::default()
+        }).unwrap();
+    let p = buffer.policies();
+    assert_eq!((p[0].visits, p[1].visits), (1, 1));
+    let preferred = if p[0].mv.order_key() < p[1].mv.order_key() { 0 } else { 1 };
+    assert_eq!(buffer.samples()[0].selected, p[preferred].mv);
+}

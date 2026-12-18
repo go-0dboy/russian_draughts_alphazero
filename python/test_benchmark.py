@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from benchmark import cases, digest, engine, evaluate, spec
+from benchmark import compare_batches, cases, digest, engine, evaluate, spec
 
 
 def test_benchmark(repo=None):
@@ -45,12 +45,22 @@ def test_benchmark(repo=None):
     assert result["pentanomial"] == [0, 0, 1, 0, 0]
     assert [c.args[0] for c in classic.call_args_list] == [
         "new", "play 9 13 -", "new", "go nodes 100 64", "play 9 13 -"]
+    single = Mock(side_effect=["ok", "live", "moves 9:13:- 9:14:-", "profile 9:13:- 0.25 9:13:-=3 9:14:-=1"])
+    batched = Mock(side_effect=["ok", "profile 9:14:- -0.25 9:14:-=4 9:13:-=0"])
+    metrics = compare_batches(single, batched, data, 5)
+    assert metrics["changed"] == 1 and metrics["reference_hits"] == [1, 0]
+    assert metrics["mean_visit_tv"] == .75 and metrics["mean_abs_value_delta"] == .5
     if repo:
         with engine([repo/"target/debug/examples/nn_bench", repo/"models/bootstrap_a2_v1.rdnn", "16"],
                     "ready nn-bench/1") as nn:
             assert evaluate(nn, None, data, 10)["tested"] == 1
             assert nn("play 9:13:-") == "ok"
             assert nn("status") == "live"
+            with engine([repo/"target/debug/examples/nn_bench", repo/"models/bootstrap_a2_v1.rdnn",
+                         "16", "1"], "ready nn-bench/1") as one:
+                result = compare_batches(one, nn, data, 16)
+                assert result["tested"] == 1
+                print("batch audit", result)
     print("benchmark OK")
 
 
