@@ -5,11 +5,11 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use russian_draughts_engine::{
-    load_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
+    read_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
     best_cpu_backend, DatasetMetadata, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode,
     MctsScratch, Move, endgame::RoadArbiter, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
     SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayStopReason, TrainingSample, TtBucket, Wdl,
-    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH, NN_WEIGHT_COUNT,
+    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH,
     SharedInferenceConfig, SharedInferenceHub, SharedInferenceClient, SHARED_MAX_CLIENTS,
 };
 
@@ -403,8 +403,7 @@ fn main() {
     if workers == 0 || services == 0 || services > workers { panic!("требуется 1 <= services <= workers"); }
 
 
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
+    let (header, weights) = read_model(&mut File::open(&model_path).expect("cannot open model"))
         .expect("invalid model");
     let backend = best_cpu_backend();
     let python_device = std::env::var("AZ_TORCH_DEVICE").ok();

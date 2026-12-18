@@ -14,7 +14,7 @@ from model import (
 )
 
 MAGIC = b"RDZNN001"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 HEADER_SIZE = 64
 ARCHITECTURE_ID = 2
 INPUT_SCHEMA = 1
@@ -60,18 +60,21 @@ def flatten_weights(model: RussianDraughtsNet) -> np.ndarray:
     return np.concatenate(chunks)
 
 
-def _parse_header(data: bytes, expected_weights: int) -> ModelMetadata:
+def _parse_header(data: bytes, model: RussianDraughtsNet) -> ModelMetadata:
     if len(data) < HEADER_SIZE:
         raise ValueError("model too small")
     if data[:8] != MAGIC:
         raise ValueError("bad model magic")
     values = struct.unpack_from("<10H", data, 8)
     version, header_size, arch, planes, channels, blocks, vhidden, phidden, pfeatures, _ = values
-    if version != FORMAT_VERSION or header_size != HEADER_SIZE:
+    if version not in (1, FORMAT_VERSION) or header_size != HEADER_SIZE:
         raise ValueError("unsupported model format")
+    expected_weights = expected_weight_count(model)
+    if version == 1 and (blocks, channels) != (6, 64):
+        raise ValueError("invalid legacy layout")
     if (arch, planes, channels, blocks, vhidden, phidden, pfeatures) != (
-        ARCHITECTURE_ID, INPUT_PLANES, CHANNELS, RESIDUAL_BLOCKS,
-        VALUE_HIDDEN, POLICY_HIDDEN, POLICY_FEATURES,
+        ARCHITECTURE_ID, INPUT_PLANES, model.channels, len(model.blocks),
+        VALUE_HIDDEN, POLICY_HIDDEN, model.policy_features,
     ):
         raise ValueError("model architecture mismatch")
     weight_count, = struct.unpack_from("<I", data, 28)
@@ -85,12 +88,9 @@ def _parse_header(data: bytes, expected_weights: int) -> ModelMetadata:
 
 
 def load_rdnn(model: RussianDraughtsNet, path: str | Path) -> ModelMetadata:
-    if model.channels != CHANNELS or len(model.blocks) != RESIDUAL_BLOCKS:
-        raise ValueError("RDNN requires the production 6x64 architecture")
     path = Path(path)
     data = path.read_bytes()
-    expected = expected_weight_count(model)
-    meta = _parse_header(data, expected)
+    meta = _parse_header(data, model)
     expected_size = HEADER_SIZE + meta.weight_count * 4
     if len(data) != expected_size:
         raise ValueError(f"model size mismatch: {len(data)} != {expected_size}")
@@ -114,21 +114,31 @@ def load_rdnn(model: RussianDraughtsNet, path: str | Path) -> ModelMetadata:
 
 
 def export_rdnn(model: RussianDraughtsNet, path: str | Path, model_version: int, model_family: int = MODEL_FAMILY) -> ModelMetadata:
-    if model.channels != CHANNELS or len(model.blocks) != RESIDUAL_BLOCKS:
-        raise ValueError("RDNN requires the production 6x64 architecture")
     path = Path(path)
     weights = flatten_weights(model)
+    if not np.isfinite(weights).all():
+        raise ValueError("nonfinite model")
     payload = weights.tobytes(order="C")
     crc = zlib.crc32(payload) & 0xFFFF_FFFF
     header = bytearray(HEADER_SIZE)
     header[:8] = MAGIC
     struct.pack_into(
         "<10H", header, 8,
-        FORMAT_VERSION, HEADER_SIZE, ARCHITECTURE_ID, INPUT_PLANES, CHANNELS,
-        RESIDUAL_BLOCKS, VALUE_HIDDEN, POLICY_HIDDEN, POLICY_FEATURES, 0,
+        FORMAT_VERSION, HEADER_SIZE, ARCHITECTURE_ID, INPUT_PLANES, model.channels,
+        len(model.blocks), VALUE_HIDDEN, POLICY_HIDDEN, model.policy_features, 0,
     )
     struct.pack_into("<I", header, 28, weights.size)
     struct.pack_into("<QQ", header, 32, model_family, model_version)
     struct.pack_into("<IIII", header, 48, crc, INPUT_SCHEMA, MOVE_LAYOUT, 0)
     path.write_bytes(header + payload)
     return ModelMetadata(model_family, model_version, int(weights.size), crc)
+
+def network_for_file(path):
+    with Path(path).open("rb") as f:
+        header = f.read(HEADER_SIZE)
+    if len(header) != HEADER_SIZE:
+        raise ValueError("truncated RDNN header")
+    channels, blocks = struct.unpack_from("<HH", header, 16)
+    model = RussianDraughtsNet(blocks=blocks, channels=channels)
+    _parse_header(header, model)
+    return model

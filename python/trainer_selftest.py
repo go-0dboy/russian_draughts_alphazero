@@ -261,10 +261,12 @@ if engine.is_file():
         shutil.copyfile(b.with_name("train.best.pt"), root/"checkpoints/gen002.best.pt")
         shutil.copytree(b.parent/"part00000000", root/"replay/run_gen001")
         cmd.remove("--bootstrap")
+        cmd[3:3] = ["--architecture", "10x128"]
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto31/state.json").read_text())
+        production = json.loads((root/"auto33/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
+        assert production["performance"]["architecture"] == "10x128"
         assert production["champion_sha256"] == interrupted["champion_sha256"]
         print("production v2 import and v3 handoff OK")
         output = subprocess.check_output([
@@ -300,5 +302,6 @@ if engine.is_file():
 from test_progress import test_progress
 test_progress()
 
-from test_architecture import test_architecture
+from test_architecture import test_architecture, test_growth
 test_architecture()
+test_growth()

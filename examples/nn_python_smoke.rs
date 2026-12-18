@@ -1,8 +1,8 @@
 //! Test real Rust-to-Torch protocol on multiple histories, both sides and
 //! variable legal move counts. CPU serves as the FP32 reference.
-use russian_draughts_engine::{best_cpu_backend, generate_moves, load_model,
+use russian_draughts_engine::{best_cpu_backend, generate_moves, read_model,
     BatchEvaluationRequest, BatchEvaluator, CpuNetwork, EvaluationState, Game,
-    Move, Position, Side, Wdl, NN_WEIGHT_COUNT, DEFAULT_MOVE_BUFFER_CAPACITY, SharedInferenceHub, SharedInferenceConfig};
+    Move, Position, Side, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, SharedInferenceHub, SharedInferenceConfig};
 use russian_draughts_engine::python_inference::PythonNetwork;
 use std::{fs::File, path::Path};
 
@@ -13,10 +13,10 @@ fn main() {
     let device = std::env::var("AZ_TORCH_DEVICE").unwrap_or_else(|_| "cpu".into());
     let python = std::env::var("AZ_PYTHON").unwrap_or_else(|_| "python3".into());
     let script = std::env::var("AZ_TORCH_SCRIPT").unwrap_or_else(|_| "python/inference_worker.py".into());
-    let model = Path::new("models/bootstrap_a2_v1.rdnn");
+    let path = std::env::args().nth(1).unwrap_or_else(|| "models/bootstrap_a2_v1.rdnn".into());
+    let model = Path::new(&path);
     let script = Path::new(&script);
-    let mut weights = vec![0.0; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(model).unwrap(), &mut weights).unwrap();
+    let (header, weights) = read_model(&mut File::open(model).unwrap()).unwrap();
     let mut cpu = CpuNetwork::new_with_backend(&weights, header, best_cpu_backend()).unwrap();
     let mut torch = PythonNetwork::spawn(&python, script, model, header, &device).unwrap();
     let mut game = Game::initial();

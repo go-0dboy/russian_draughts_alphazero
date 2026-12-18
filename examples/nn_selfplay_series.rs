@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use russian_draughts_engine::{
-    load_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
+    read_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
     CpuNetwork, DatasetMetadata, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode,
     MctsScratch, Move, NoAdjudicator, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
     SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayStopReason, TrainingSample, TtBucket, Wdl,
-    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
+    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH,
 };
 
 const BATCH: usize = 8;
@@ -174,8 +174,7 @@ fn main() {
     let worker_dir = run_dir.join(format!("worker_{worker_id:04}"));
     create_dir_all(&worker_dir).expect("cannot create replay worker directory");
 
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
+    let (header, weights) = read_model(&mut File::open(&model_path).expect("cannot open model"))
         .expect("invalid model");
     let mut evaluator = CpuNetwork::new(&weights, header).expect("cannot construct CPU network");
 

@@ -1,8 +1,8 @@
 use std::fs::File;
 
 use russian_draughts_engine::{
-    generate_moves, load_model, BatchEvaluationRequest, BatchEvaluator, CpuNetwork, EvaluationState,
-    Game, Move, Wdl, NN_WEIGHT_COUNT, DEFAULT_MOVE_BUFFER_CAPACITY,
+    generate_moves, read_model, BatchEvaluationRequest, BatchEvaluator, CpuNetwork, EvaluationState,
+    Game, Move, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY,
 };
 
 fn main() {
@@ -10,8 +10,7 @@ fn main() {
         .nth(1)
         .unwrap_or_else(|| "models/bootstrap_a2_v1.rdnn".to_string());
     let mut file = File::open(&model_path).expect("cannot open model");
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut file, &mut weights).expect("invalid model file");
+    let (header, weights) = read_model(&mut file).expect("invalid model file");
     let mut network = CpuNetwork::new(&weights, header).expect("cannot construct CPU network");
 
     let game = Game::initial();
@@ -30,7 +29,7 @@ fn main() {
         .expect("NN evaluation failed");
     println!("Проверка реальной NN русских шашек v{}", russian_draughts_engine::ENGINE_VERSION);
     println!("Семейство/версия модели : {:#018x}/{}", header.model_family, header.model_version);
-    println!("Весов                    : {}", NN_WEIGHT_COUNT);
+    println!("Весов                    : {}", weights.len());
     println!("Вычислительный модуль    : {}", network.backend_name());
     println!("Легальных ходов          : {count}");
     println!("W/D/L                    : {:.6} {:.6} {:.6}", wdls[0].win, wdls[0].draw, wdls[0].loss);

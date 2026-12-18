@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from model import RussianDraughtsNet
-from model_io import load_rdnn
+from model_io import load_rdnn, network_for_file
 from torch_dataset import decode_move
 
 MAX_BATCH = 256
@@ -28,7 +28,7 @@ def main():
     parser.add_argument("device", choices=["cpu", "cuda"])
     args = parser.parse_args()
     torch.set_num_threads(1)
-    net = RussianDraughtsNet()
+    net = network_for_file(args.model)
     meta = load_rdnn(net, args.model)
     device = torch.device(args.device)
     net.to(device).eval()
