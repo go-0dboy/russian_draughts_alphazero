@@ -239,11 +239,16 @@ if engine.is_file():
         interrupted["pending_pairs"] = 2
         state.write_text(json.dumps(interrupted))
         cmd[-1] = "4"
-        subprocess.run(cmd + ["--arena", str(arena)], check=True, env=env, timeout=240)
+        subprocess.run(cmd + ["--arena", str(arena), "--every", "1", "--pairs", "2"], check=True, env=env, timeout=240)
         resumed = json.loads(state.read_text())
         assert resumed["latest"] == 4 and resumed["champion"] == 2
         assert "pending_pairs" not in resumed
         assert (root / "auto-test/v000003/arena.json").is_file()
+        history = json.loads((root / "auto-test/progress.json").read_text())["history"]
+        assert [r["version"] for r in history] == [2, 3, 4]
+        assert history[-1]["parent"]["opponent"] == 3 and history[-1]["arena"]["opponent"] == 2
+        assert history[-1]["checks_without_promotion"] == 2 and history[-1]["games_hour"] > 0
+        assert history[-1]["samples_sec"] > 0 and history[-1]["loss_kind"] == "train"
         print("pending arena recovered, champion retained, learner advanced to v4")
 
         # Exercise the actual production entry point with a real generated v2.
@@ -256,7 +261,7 @@ if engine.is_file():
         cmd.remove("--bootstrap")
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto28/state.json").read_text())
+        production = json.loads((root/"auto30/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["champion_sha256"] == interrupted["champion_sha256"]
         print("production v2 import and v3 handoff OK")
@@ -280,3 +285,6 @@ if engine.is_file():
     from test_benchmark import test_benchmark
     subprocess.run(["cargo", "build", "--example", "nn_bench"], cwd=engine.parents[3], check=True)
     test_benchmark(engine.parents[3])
+
+from test_progress import test_progress
+test_progress()
