@@ -13,7 +13,8 @@ from pathlib import Path
 
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
+from training_budget import plan
 
 from dataset_format import TrainingShard
 from torch_dataset import MixedReplayDataset, collate_training
@@ -115,16 +116,20 @@ def make_dataset(info, max_open_shards):
     )
 
 
-def make_loader(ds, batch_size, shuffle, seed, num_workers=0, pin_memory=False):
+def make_loader(ds, batch_size, shuffle, seed, num_workers=0, pin_memory=False, samples=None):
     if len(ds) == 0:
         return None
     generator = torch.Generator()
     generator.manual_seed(seed)
+    sampler = None
+    if samples is not None:
+        sampler = RandomSampler(ds, replacement=False, num_samples=samples, generator=generator)
+        shuffle = False
     return DataLoader(
         ds,
         batch_size=batch_size,
-        shuffle=shuffle,
-        generator=generator if shuffle else None,
+        sampler=sampler, shuffle=shuffle,
+        generator=generator if shuffle or sampler is not None else None,
         collate_fn=collate_training,
         num_workers=num_workers,
         pin_memory=pin_memory,
@@ -319,6 +324,7 @@ def main():
     print_banner("trainer")
     ap = argparse.ArgumentParser(description="Train Network N+1 from a bounded mixed replay window.")
     ap.add_argument("dataset", nargs="+", help="one or more immutable .rdz shards/directories")
+    ap.add_argument("--replay-ratio", type=float, help="samples per fresh training position")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
@@ -441,6 +447,12 @@ def main():
     print(f"replay mmap cache : {args.max_open_shards} shard(s)/dataset process")
     print(f"device            : {args.device}")
 
+    budget = None
+    if args.replay_ratio is not None:
+        if args.epochs != 1 or args.resume or not parent_version:
+            raise ValueError("budgeted update requires a parent, one epoch and no --resume")
+        budget = plan(train_info, parent_version, args.replay_ratio, args.batch_size)
+        print("Бюджет обучения", budget, flush=True)
     train_ds = make_dataset(train_info, args.max_open_shards)
     if len(train_ds) == 0:
         train_ds.close()
@@ -459,6 +471,7 @@ def main():
                 args.seed + epoch,
                 args.num_workers,
                 pin_memory,
+                samples=budget["samples"] if budget else None,
             )
             value_loss_sum = 0.0
             policy_loss_sum = 0.0
@@ -488,6 +501,8 @@ def main():
                 policy_samples += npol
                 steps += 1
 
+            if budget and (steps != budget["steps"] or value_samples != budget["samples"]):
+                raise RuntimeError("training budget mismatch")
             if steps == 0 or value_samples == 0:
                 raise RuntimeError("no completed samples available for training")
             train_value = value_loss_sum / value_samples
@@ -552,6 +567,7 @@ def main():
                 best_model=best_model_state,
                 split_seed=args.split_seed,
             )
+            common["training_budget"] = budget
             latest_obj = dict(common)
             latest_obj["checkpoint_kind"] = "latest"
             latest_obj["best_checkpoint"] = str(best_checkpoint)

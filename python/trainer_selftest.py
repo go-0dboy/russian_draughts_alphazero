@@ -198,6 +198,9 @@ if engine.is_file():
         state = root / "auto-test/state.json"
         saved = state.read_bytes()
         assert json.loads(saved)["latest"] == 3
+        budget = json.loads(saved)["budget"]
+        assert budget["source"] == 2 and budget["fresh"] == budget["samples"] < budget["window"]
+        assert budget["steps"] == math.ceil(budget["samples"]/256)
         subprocess.run(cmd, check=True, env=env, timeout=60)
         assert state.read_bytes() == saved
         assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
@@ -253,10 +256,22 @@ if engine.is_file():
         cmd.remove("--bootstrap")
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto26/state.json").read_text())
+        production = json.loads((root/"auto27/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["champion_sha256"] == interrupted["champion_sha256"]
         print("production v2 import and v3 handoff OK")
 
 from test_arena_control import test_control
 test_control()
+
+from test_budget import test_budget
+test_budget()
+from train import make_loader
+for count in (3, 7, 19):
+    def indices():
+        loader = make_loader(list(range(7)), 4, True, 42, samples=count)
+        return list(loader.sampler)
+    draws = indices()
+    assert draws == indices() and len(draws) == count
+    assert len(set(draws[:7])) == min(7,count)
+print("budget sampler reproducibility OK")
