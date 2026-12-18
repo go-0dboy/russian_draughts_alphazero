@@ -487,3 +487,35 @@ AZ_TRAIN_REPLAY указывает на другой завершённый **tr
 AZ_TRAIN_STEPS. Образ draughts-selfplay:0.35 переиспользуется,
 новые Python modules монтируются read-only; GPU monitor и summary
 лежат исключительно в ~/az-bench. Никакая модель не публикуется.
+
+### Результаты 2.5a (18.12.2026)
+
+P100 CUDA 12.6 / Torch 2.7.1, candidate_v2 SHA256
+8749b18b04a454e582a6c7be4960db3a8aa47d4c4d72e3352ab3aeea37f69488.
+984 games, 873 train / 111 val shards, 46865 / 5953 samples,
+preflight 2.944 s. Replay SHA256
+80d88d774db3e187fd4004f3ebb93f822113be3bb5382104ebffca4c2fffd895.
+Legal trajectories, exact state/collate/CPU loss and gradient parity OK.
+Per-seed index hashes identical across all four modes. Each row 49152
+timed samples (3x64x256), total seconds aggregated before throughput.
+
+| Codec | Workers | Seconds | Samples/s | Loader wait s (%) | Train step s | Startup/warmup s |
+|---|---:|---:|---:|---:|---:|---:|
+| scalar | 0 | 79.553 | 617.853 | 75.643 (95.08%) | 3.910 | 5.830 |
+| scalar | 4 | 19.493 | 2521.542 | 14.397 (73.86%) | 5.095 | 2.359 |
+| vector | 0 | 13.449 | 3654.761 | 9.625 (71.57%) | 3.824 | 0.911 |
+| vector | 4 | 6.233 | 7885.691 | 0.126 (2.02%) | 6.106 | 1.113 |
+
+Peak CUDA allocated ~117.12 MiB across modes. Combined speedup 12.76x
+on timed steps; including startup/warmup (same positions) ~11.62x.
+Maximum within-seed range value loss 0.0001873, policy loss 0.0000190;
+CUDA reductions are not bitwise deterministic, not evidence of strength
+difference. Only throughput measured, not whole selfplay+training cycle.
+Accept vector default and CUDA 4 loader workers, one main Torch CPU
+thread; CPU 0 workers. Train/validation both select the correct collate,
+same replay identity, sampler, checkpoint lineage, metrics, optimizer.
+Manual override --replay-codec scalar|vector --num-workers N
+--torch-threads N. Checkpoint records replay_loader; deploy/service
+--shm-size=1g for safe worker prefetch, no preallocation. No RDZ change.
+Next 2.6: measured precision / memory layout before further architecture
+comparison; FP32 stays default until parity and full search tests.

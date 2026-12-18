@@ -23,7 +23,7 @@ if sudo systemctl is-active --quiet az-training.service; then
   exit 1
 fi
 sudo docker build -f Dockerfile.selfplay -t "$image" .
-container=(sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" -e AZ_TORCH_DEVICE=cuda)
+container=(sudo docker run --rm --gpus all --shm-size=1g --user "$(id -u):$(id -g)" -e AZ_TORCH_DEVICE=cuda)
 readonly_run=("${container[@]}" -v "$data:/data:ro" "$image")
 "${readonly_run[@]}" python python/server_check.py /data
 "${readonly_run[@]}" nn_python_smoke /data/models/candidate_v2.rdnn

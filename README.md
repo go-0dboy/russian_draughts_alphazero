@@ -37,7 +37,7 @@ SIMD. Все три размера доступны в самоигре, обу�
 в ~/az-growth и без параллельного запуска службы на том же каталоге
 
 ```bash
-sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+sudo docker run --rm --gpus all --shm-size=1g --user "$(id -u):$(id -g)" \
   -v "$HOME/az-growth:/data" draughts-selfplay:0.35 \
   python -u python/auto_train.py /data --until 12 \
   --grow-at 5=10x128 --grow-at 10=15x128
@@ -48,6 +48,15 @@ sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
 перед обучением v5 расширяются веса. В train.py доступен прямой выбор
 --architecture 10x128 с --init-rdnn или --continue-checkpoint.
 При --resume изменение размера и уменьшение сети запрещены.
+
+Replay по умолчанию использует пакетное векторное построение всех 41
+плоскостей. CUDA: 4 DataLoader workers, 1 главный PyTorch CPU thread;
+CPU: 0 workers. Явный контроль в train.py:
+`--replay-codec scalar|vector --num-workers N --torch-threads N`.
+Протокол RDZ, split, samplers, targets, loss и optimizer не изменены.
+Для CUDA в Docker используйте `--shm-size=1g` (deploy и systemd уже
+настроены); это верхний лимит tmpfs, а не предвыделение 1 ГиБ RAM.
+Конфигурация загрузчика сохраняется в checkpoint как replay_loader.
 
 Дополнительные каналы получают независимые веса. Их вход в прежние каналы
 и головы сначала закрыт нулевыми коэффициентами. В новых блоках вторая
@@ -88,7 +97,7 @@ c3 с двумя взятиями по три фигуры до e1, поворо
 После сборки образа 0.34 из раздела запуска на P100
 
 ```bash
-sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+sudo docker run --rm --gpus all --shm-size=1g --user "$(id -u):$(id -g)" \
   -v "$HOME/az-training:/data:ro" draughts-selfplay:0.35 \
   python python/architecture_bench.py /data/replay/run_gen001 \
   --batch 256 --warmup 5 --steps 50 | tee "$HOME/az-arch-256.jsonl"
@@ -253,7 +262,7 @@ replay/run_gen001 в том же корне. Сохраните резервну
 ```bash
 bash deploy.sh check
 bash deploy.sh run
-sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+sudo docker run --rm --gpus all --shm-size=1g --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
   -v "$HOME/az-training:/data:ro" draughts-selfplay:0.35 \
   nn_match /data/auto35/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
