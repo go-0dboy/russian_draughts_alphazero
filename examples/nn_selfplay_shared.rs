@@ -358,6 +358,25 @@ fn run_worker(
     summary
 }
 
+fn parse_selected_ids(raw: &str, games: u32) -> Result<Vec<u64>, &'static str> {
+    let mut ids = raw.split(',').map(|item| item.trim().parse::<u64>())
+        .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid AZ_GAME_IDS")?;
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate game ID"); }
+    if ids.len() != games as usize || ids.last() == Some(&u64::MAX) {
+        return Err("AZ_GAME_IDS must contain exactly games distinct IDs below u64::MAX");
+    }
+    Ok(ids)
+}
+
+#[test]
+fn diagnostic_ids_are_unique_and_complete() {
+    assert_eq!(parse_selected_ids("92,26,59", 3).unwrap(), vec![26,59,92]);
+    assert!(parse_selected_ids("1,1", 2).is_err());
+    assert!(parse_selected_ids("2,", 2).is_err());
+    assert!(parse_selected_ids("1,2", 3).is_err());
+}
+
 fn main() {
     if std::env::args().count() > 11 {
         panic!("лишние аргументы: в v0.19.1 повторное использование MCTS-дерева удалено; последний аргумент — coalesce_micros");
@@ -405,11 +424,21 @@ fn main() {
     }
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
-    create_dir_all(&run_dir).expect("cannot create replay run directory");
-    let first_game_id = next_run_game_id(&run_dir);
     let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
-    for offset in 0..games as u64 {
-        worker_games[offset as usize % workers].push(first_game_id + offset);
+    if let Some(raw) = std::env::var_os("AZ_GAME_IDS") {
+        let ids = parse_selected_ids(raw.to_str().expect("invalid ID encoding"), games)
+            .expect("bad diagnostic game list");
+        create_dir_all(&replay_root).expect("cannot create diagnostic root");
+        std::fs::create_dir(&run_dir).expect("diagnostic run requires a new run ID");
+        for (offset, id) in ids.into_iter().enumerate() {
+            worker_games[offset % workers].push(id);
+        }
+    } else {
+        create_dir_all(&run_dir).expect("cannot create replay run directory");
+        let first_game_id = next_run_game_id(&run_dir);
+        for offset in 0..games as u64 {
+            worker_games[offset as usize % workers].push(first_game_id + offset);
+        }
     }
 
     let started = Instant::now();
