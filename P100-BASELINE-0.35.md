@@ -412,3 +412,35 @@ deterministic guard; существующий CUDA образ монтирует
 overlay. Без пересборки PyTorch/CUDA. По умолчанию 12 unprofiled
 блоков — все необходимые storage counters уже есть;
 AZ_STORAGE_PROFILE_EVERY=500 добавляет отдельно профилируемые блоки.
+
+### Результаты 2.2a (18.12.2026, P100)
+
+Все 768/768 партий опубликованы, ошибок, truncation и adjudication нет.
+Агрегаты по трём matched seeds (total positions / total elapsed):
+
+| Mode | Replay | Seconds | Replay/s | NN/replay | Eval hit % | Eval evictions | Peak Rust RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| control | 12458 | 188.226 | 66.186 | 340.806 | 52.200 | 479582 | 495.78 |
+| smalltt | 12509 | 184.896 | 67.654 | 341.633 | 52.101 | 489322 | 360.56 |
+| largecache | 12500 | 185.581 | 67.356 | 341.346 | 52.130 | 11374 | 759.83 |
+| both | 12523 | 184.653 | 67.819 | 341.689 | 52.116 | 11397 | 624.92 |
+
+Smalltt +2.22% replay/s, -27.27% peak Rust RSS; per-seed replay/s
+65.21/70.84/63.18 control vs 70.19/71.16/62.26 smalltt.
+TT hits 891 vs 885 (~0.01%), replacements 0 vs 15911.
+Largecache ~42x fewer evictions, but hit rate and NN/replay do not
+improve, RSS +53.26%; both +2.47% replay/s and +26.05% RSS, not warranted.
+No policy-capacity resets in any run. Maximum nodes 800, edges 9819,
+policy values 325851 (of 524288).
+
+Decision: merge configuration/telemetry and guarded benchmark. Keep
+16384/8192/524288 as general defaults: the modest speed difference is
+not consistent across seeds; shrinking a TT can change graph sharing
+and these timing data do not establish equal strength. For explicit
+800-simulation memory-constrained runs, use AZ_MCTS_TT_BUCKETS=1024;
+repeat strength/capacity checks before changing defaults or using it
+at a different budget. No benefit demonstrated from larger NN cache.
+Do not reduce node/edge/policy capacity from observed maxima alone:
+rare positions and larger simulation budgets can need more space.
+Next experiment: training loader/compute profiling, then measured
+replay optimization (2.5), not further storage tuning.
