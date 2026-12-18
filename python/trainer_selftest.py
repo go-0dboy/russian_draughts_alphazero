@@ -350,6 +350,25 @@ if engine.is_file():
         assert len(scalar_batches) == len(vector_batches) == 2
         print("production replay loader order and tensor parity OK")
 
+        # Resident precision/layout benchmark: CPU control and channels-last.
+        # CUDA AMP is measured on the server, not emulated by CPU CI.
+        from bench_precision import make_batches, run_seed
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            precision_args = SimpleNamespace(device="cpu", model=b, warmup=1,
+                                             inference_steps=2, training_steps=2)
+            precision_batches = make_batches(replay_info, bench_indices, 2, torch.device("cpu"))
+            precision_rows = run_seed(precision_args, precision_batches,
+                                      ["fp32-nchw","fp32-nhwc"], 42)
+            for row in precision_rows:
+                assert "error" not in row and "training_error" not in row, row
+                assert row["parity"]["inference_guard"] and row["parity"]["training_guard"], row
+                assert row["inference"]["samples"] == row["training"]["samples"] == 4
+        finally:
+            torch.set_num_threads(old_threads)
+        print("resident precision/layout benchmark CPU parity OK")
+
 from test_arena_control import test_control
 test_control()
 
