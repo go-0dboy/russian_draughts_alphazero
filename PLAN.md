@@ -100,6 +100,17 @@ H2D 7.83%. Эксперимент 2.4b: перенести expansion на GPU с
 и logits/gradient parity. Production trainer сохраняет reference head.
 Сценарий `bench_forward.sh` (reuse Rust binary по хешу).
 
+18.12, device expansion принят: 57.837 -> 67.783 replay/s
+(+17.20%, 191/192 в каждом варианте, 0 errors/truncation).
+Indexed head отклонён для 6x64: 56.574 replay/s (-2.18%); both
+67.100 (-1.01% против device). Исследовательский код сохранён
+в experiment/p100-indexed-reference; в production head остаётся
+reference. CUDA compact использует device expansion по умолчанию.
+Следующий эксперимент 2.2: TT / NN cache capacity; фиксировать hit/miss,
+реальную память и одинаковый budget; не отключать транспозиции без
+отдельного доказательства. Более крупные сети повторно проверить после
+основной оптимизации.
+
 | Очередь | Эксперимент | Критерий |
 |---|---|---|
 | 2.1 | Batch 128/256, 16/24/32 self-play workers; время IPC, кодирования, NN, очереди, CPU search | Измерить 64-игровой блок, затем повтор ≥3 раз с разными фиксированными seed; выбрать по positions/hour, а не синтетической скорости |

@@ -14,7 +14,6 @@ from inference_codec import DECODERS
 from policy_normalization import NORMALIZERS
 from ipc_state_codec import DENSE_STATE_BYTES, COMPACT_STATE_BYTES, expand_compact
 from device_state_codec import DeviceStateExpander
-from policy_capture_index import capture_index
 
 MAX_BATCH = 256
 # Must match DEFAULT_MOVE_BUFFER_CAPACITY. Check before decoding/allocating.
@@ -117,12 +116,12 @@ def main():
     ipc = os.environ.get("AZ_TORCH_IPC", "compact")
     if ipc not in ("dense", "compact"):
         raise ValueError("AZ_TORCH_IPC must be dense or compact")
-    expand_mode = os.environ.get("AZ_TORCH_EXPAND", "host")
+    expand_mode = os.environ.get("AZ_TORCH_EXPAND",
+        "device" if ipc == "compact" and args.device == "cuda" else "host")
     if expand_mode not in ("host", "device") or (ipc == "dense" and expand_mode == "device"):
         raise ValueError("AZ_TORCH_EXPAND must be host or device (compact only)")
-    head_mode = os.environ.get("AZ_TORCH_HEAD", "dense")
-    if head_mode not in ("dense", "indexed"):
-        raise ValueError("AZ_TORCH_HEAD must be dense or indexed")
+    if os.environ.get("AZ_TORCH_HEAD", "dense") != "dense":
+        raise ValueError("Indexed policy was not accepted; use the archived experiment branch")
     every = int(os.environ.get("AZ_TORCH_PROFILE_EVERY", "0"))
     if not 0 <= every <= 1_000_000:
         raise ValueError("AZ_TORCH_PROFILE_EVERY must be 0..1000000")
@@ -134,7 +133,7 @@ def main():
     device = torch.device(args.device)
     net.to(device).eval()
     expander = DeviceStateExpander(device) if expand_mode == "device" else None
-    profile = BatchProfile(every, mode, device, softmax, ipc, expand_mode, head_mode) if every else None
+    profile = BatchProfile(every, mode, device, softmax, ipc, expand_mode) if every else None
     sync_gpu = profile is not None and device.type == "cuda"
     src, dst = sys.stdin.buffer, sys.stdout.buffer
     dst.write(struct.pack("<4sQQI", b"AZG2" if ipc == "compact" else b"AZG1", meta.model_family, meta.model_version, meta.payload_crc32))
@@ -161,12 +160,11 @@ def main():
             owners = np.repeat(np.arange(n, dtype=np.int64), counts)
             raw = np.concatenate(parts)
             fr, to, mask, features = decode(raw, sides[owners])
-            extra = capture_index(owners, mask) if head_mode == "indexed" else ()
             if profile:
                 profile.mark("decode")
             state_input = states.view("<i4") if expander is not None else states
             inputs = [torch.as_tensor(x, device=device) for x in
-                      (state_input, owners, fr, to, mask, features, *extra)]
+                      (state_input, owners, fr, to, mask, features)]
             if sync_gpu:
                 torch.cuda.synchronize(device)
             if profile:

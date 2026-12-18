@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Matched 2x2 experiment: state expansion placement vs policy feature assembly.
+# Matched device/host expansion. Historical 2x2 experiment: experiment/p100-indexed-reference.
 # Optional positional argument: verified Rust binaries from the prior IPC test.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -44,7 +44,7 @@ else
 fi
 for name in nn_ipc_fixture nn_python_smoke nn_selfplay_shared; do test -x "$bin_dir/$name"; done
 sha256sum "$bin_dir/"{nn_ipc_fixture,nn_python_smoke,nn_selfplay_shared} > "$root/binaries.sha256"
-sha256sum python/{inference_worker,ipc_state_codec,device_state_codec,policy_capture_index,model,inference_codec,policy_normalization}.py > "$root/overlay.sha256"
+sha256sum python/{inference_worker,ipc_state_codec,device_state_codec,model,inference_codec,policy_normalization}.py > "$root/overlay.sha256"
 nvidia-smi > "$root/nvidia-smi.txt"
 nvidia-smi --query-gpu=timestamp,name,utilization.gpu,memory.used,temperature.gpu,power.draw --format=csv -l 1 > "$root/gpu.csv" &
 monitor=$!
@@ -55,19 +55,16 @@ container=(sudo docker run --rm --gpus all --user "$(id -u):$(id -g)"
 "${container[@]}" "$image" /ipc-bin/nn_ipc_fixture > "$root/state-fixture.bin"
 "${container[@]}" "$image" python python/test_ipc_state_codec.py --fixture /bench/state-fixture.bin
 "${container[@]}" "$image" python python/test_device_state_codec.py --device cuda --fixture /bench/state-fixture.bin
-"${container[@]}" "$image" python python/test_policy_indexed.py --device cuda
 "${container[@]}" "$image" python python/test_inference_worker.py
 "${container[@]}" "$image" python python/bench_codec.py /data/replay/run_gen001 | tee "$root/codec.json"
 mode_env() {
   case "$1" in
     control) expand=host; head=dense ;;
     device) expand=device; head=dense ;;
-    indexed) expand=host; head=indexed ;;
-    both) expand=device; head=indexed ;;
     *) return 2 ;;
   esac
 }
-for mode in control device indexed both; do
+for mode in control device; do
   mode_env "$mode"
   "${container[@]}" -e AZ_TORCH_EXPAND="$expand" -e AZ_TORCH_HEAD="$head" "$image" \
     /ipc-bin/nn_python_smoke /data/models/candidate_v2.rdnn 2>&1 | tee "$root/parity-$mode.log"
@@ -85,16 +82,11 @@ run() {
 # Rotate ordering rather than always heating the GPU with the same mode.
 for ((i=0;i<repeats;i++)); do
   run_seed=$((seed+i))
-  case $((i % 4)) in
-    0) modes=(control device both indexed) ;;
-    1) modes=(device indexed control both) ;;
-    2) modes=(indexed both device control) ;;
-    3) modes=(both control indexed device) ;;
-  esac
+  if ((i % 2 == 0)); then modes=(control device); else modes=(device control); fi
   for mode in "${modes[@]}"; do run "${mode}-r$i" "$mode" 0 "$run_seed"; done
 done
 if ((profile_every > 0)); then
-  for mode in control device indexed both; do run "${mode}-profile" "$mode" "$profile_every" "$seed"; done
+  for mode in control device; do run "${mode}-profile" "$mode" "$profile_every" "$seed"; done
 fi
 "${container[@]}" "$image" python python/summarize_codec.py /bench
 echo "Result: $root/summary.json (not training replay)"

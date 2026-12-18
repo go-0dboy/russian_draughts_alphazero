@@ -311,3 +311,49 @@ AZ_BENCH_SEED=20261224 AZ_FORWARD_REPEATS=3 bash bench_forward.sh \
 после проверки commit и SHA256; compact задаётся явно. Если они
 отсутствуют, запуск без аргумента соберёт только Rust binaries.
 Образ draughts-selfplay:0.35 и данные обучения не изменяются.
+
+## Подтверждение и принятие device expansion (18.12.2026)
+
+Сервер: `~/az-bench/20261218T182432Z-forward-23294/summary.json`.
+Полный скрипт четырёх вариантов и indexed head сохранены в ветке
+`experiment/p100-indexed-reference` (commit 0604860bf9f90097590cad8151310c79919e23b0).
+Все CUDA preflight пройдены: Rust fixture, device tensor byte parity,
+logits/gradients (6x64, 10x128), Rust/Torch parity на candidate_v2.
+Три matched seed 20261224/25/26, 64 games, 32x256, 800 MCTS.
+Unprofiled:
+
+| Seed | control replay/s | device | indexed | both |
+|---|---:|---:|---:|---:|
+| 20261224 | 54.16 | 61.74 | 51.62 | 62.09 |
+| 20261225 | 62.30 | 73.25 | 61.08 | 72.96 |
+| 20261226 | 57.52 | 69.16 | 57.67 | 67.00 |
+
+| Суммы 3 запусков | control | device | indexed | both |
+|---|---:|---:|---:|---:|
+| seconds | 220.483 | 186.934 | 223.530 | 188.465 |
+| replay | 12752 | 12671 | 12646 | 12646 |
+| replay/s | 57.837 | 67.783 | 56.574 | 67.100 |
+| NN/s | 20077.65 | 23491.11 | 19570.16 | 23212.17 |
+| published/hour | 3118.61 | 3678.30 | 3076.10 | 3648.42 |
+| published | 191/192 | 191/192 | 191/192 | 191/192 |
+
+0 errors/truncation, одинаковый 1 adjudication (seed 20261224),
+leaf_cutoffs/proof_nodes совпали. Device +17.20% replay/s;
+indexed -2.18%; both -1.01% относительно device. Различия траекторий
+при floating-point batching не являются измерением силы. Текущее
+решение: device expansion по умолчанию для CUDA/compact, host для CPU
+и dense IPC. Host явный контроль. Indexed head **не входит** в main:
+в профиле forward уменьшилось 33.410 -> 31.403 с, decode (в том числе
+формирование индексов) выросло 3.651 -> 6.216 с. Пики allocated
+48.240 -> 44.694 MiB при host/indexed, device/both 43.547 MiB против
+48.033 MiB device; экономия недостаточна для текущего 6x64.
+Вернуться к indexed только при сравнении больших сетей и тренировки.
+
+Profile seed 20261224, 10000 batches: control host expansion 12.253 с
++ H2D 5.022 с; device host expansion 0.022 с + H2D 2.854 с +
+device_expand 2.865 с (вместе 17.274 -> 5.742 с).
+Device profile forward 32.889 с (64.26% измеренного времени).
+57.837 -> 67.783 replay/s; против 30.839 исходного этапа (разные seed)
+ориентировочно +119.80%. Переходим к 2.2: размеры TT / NN cache и
+арен, строгий benchmark с hit/miss и памятью. Не менять PUCT, noise,
+temperature, adjudication, формат replay или веса.
