@@ -1,4 +1,37 @@
-# Русские шашки AlphaZero 0.28.0
+# Русские шашки AlphaZero 0.29.0
+
+## 0.29 — внешняя оценка силы
+
+На Linux из корня проекта. Нужны корпус corpus-v2/1 с manifest.json и
+файлами партий, а для второго запуска ещё и собранный classic_engine
+(rd-classic/1). Подставьте свои пути в CORPUS и CLASSIC.
+
+```bash
+cargo build --release --example nn_bench
+MODEL="$HOME/az-training/models/candidate_v2.rdnn"
+python3 python/benchmark.py "$CORPUS" "$MODEL" --limit 100 --ply 12
+python3 python/benchmark.py "$CORPUS" "$MODEL" --classic "$CLASSIC" --limit 100 --ply 4 --nodes 100000
+```
+
+Первый запуск берёт первые 100 разных последовательностей из 12 полуходов
+от стандартной позиции в reference. Сравнивается следующий ход MCTS
+с ходом из записи. Вынужденные ходы исключаются после отбора. Совпадение
+не доказывает правильность хода. Транспозиции могут дать одинаковые позиции.
+
+Второй запуск берёт дебюты из arena и меняет цвета в каждой паре.
+800 симуляций AlphaZero и 100 тысяч узлов classic на ход — фиксированные
+бюджеты, время может различаться. Для сравнения сетей сохраняйте одинаковые
+параметры, контрольные суммы корпуса и движков. Пять счётчиков соответствуют
+0, ½, 1, 1½ и 2 очкам сети за пару. score — доля набранных очков.
+При необходимости арбитража или после 256 полуходов без результата
+вся пара исключается. Ошибки протокола прерывают запуск. При отсутствии
+пригодных случаев метрика равна null.
+
+Проверяются SHA-256 файла, идентификаторы партий и разбиение по seed.
+Совпадения позиций между выборками возможны. Эти проверки не доказывают
+независимость от данных обучения классического движка. Инструмент читает
+только выбранный раздел, не пишет replay, не влияет на выбор чемпиона.
+Для итогового теста оставляем final закрытым.
 
 ## 0.28 — проверка исключения для большой дороги
 
@@ -46,14 +79,14 @@ replay/run_gen001 в том же корне. Сохраните резервну
 тестовой директории. Старая сессия auto/ не импортируется.
 
 ```bash
-sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.28 .
-sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.28
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.29 .
+sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.29
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data" draughts-selfplay:0.28 \
+  -v "$HOME/az-training:/data" draughts-selfplay:0.29 \
   python -u python/auto_train.py /data --until 3
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.28 \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.29 \
   nn_match /data/auto28/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 

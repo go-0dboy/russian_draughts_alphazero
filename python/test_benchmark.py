@@ -2,7 +2,7 @@ import hashlib
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from benchmark import cases, digest, engine, evaluate, spec
 
@@ -37,6 +37,14 @@ def test_benchmark(repo=None):
     with patch("benchmark.match", side_effect=[1, None, 1, 0.5]):
         result = evaluate(None, True, [(), ()], 10)
         assert result["score"] == 0.75 and result["excluded_pairs"] == 1
+    # Two short games with reversed active engines, same opening.
+    nn = Mock(side_effect=["ok", "live", "bestmove 9:13:-", "ok", "white",
+                           "ok", "live", "ok", "white"])
+    classic = Mock(side_effect=["ok", "ok", "ok", "bestmove 9:13:- score 3", "ok"])
+    result = evaluate(nn, classic, [()], 100)
+    assert result["pentanomial"] == [0, 0, 1, 0, 0]
+    assert [c.args[0] for c in classic.call_args_list] == [
+        "new", "play 9 13 -", "new", "go nodes 100 64", "play 9 13 -"]
     if repo:
         with engine([repo/"target/debug/examples/nn_bench", repo/"models/bootstrap_a2_v1.rdnn", "16"],
                     "ready nn-bench/1") as nn:
