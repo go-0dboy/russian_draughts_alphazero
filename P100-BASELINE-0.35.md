@@ -519,3 +519,44 @@ Manual override --replay-codec scalar|vector --num-workers N
 --shm-size=1g for safe worker prefetch, no preallocation. No RDZ change.
 Next 2.6: measured precision / memory layout before further architecture
 comparison; FP32 stays default until parity and full search tests.
+
+## Эксперимент 2.6a: precision / memory layout, resident модель
+
+Одна замороженная candidate_v2 (6x64), 8 независимых batch по 256
+реальных train samples на seed (3 seeds 20261233–35), одинаковый
+отбор и порядок, фиксированный split. CRC, legality, модель и replay
+SHA проверяются. Данные уже на GPU, чтобы исключить loader, IPC,
+D2H и CPU policy softmax из замера. 8 warmup, 120 timed inference
+(модель, FP32 WDL softmax, FP32 policy logits), 64 training steps
+с AdamW, двумя FP32 losses, clipping и проверкой конечности.
+
+| Режим | Convolution memory format | Precision |
+|---|---|---|
+| fp32-nchw | contiguous | FP32 |
+| fp32-nhwc | channels_last | FP32 |
+| amp-nchw | contiguous | autocast FP16 |
+| amp-nhwc | channels_last | autocast FP16 |
+
+AMP weights/optimizer FP32, forward autocast FP16, probability/loss
+FP32, GradScaler init 1024. Overflow/nonfinite gradients отвергают
+training mode; не считать skipped steps ускорением. Layout conversion
+включён в измерение, cuDNN benchmark=False во всех режимах.
+Сравниваем с FP32/NCHW на тех же inputs: заранее выбранный guard
+макс. |WDL/policy probability diff| <=0.005, mean policy KL <=0.001,
+нет top1 flips с reference margin >=0.02, initial gradient relative
+L2 <=0.02 и loss abs <=0.01 для training. Отдельно p99, все top1 flips,
+количество clear choices; no NaN/Inf. Guards — screening, не
+доказательство равной силы и не результат настоящей самоигры.
+Выходы JSON: inference/training throughput and memory, parity,
+errors раздельно, seed/sample SHA. CI проверяет оба FP32 layouts
+на CPU и реальном replay; CUDA/AMP измеряется только на P100.
+После pass и воспроизводимого ускорения проверять выбранный режим
+через actual shared NN + MCTS с matched seeds, затем strength test
+перед изменением FP32 production defaults.
+
+```bash
+bash bench_precision.sh
+```
+
+Reuse draughts-selfplay:0.35, read-only replay/model/python overlay;
+summary.json в ~/az-bench. Ни checkpoint, ни .rdnn не публикуются.
