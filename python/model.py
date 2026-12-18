@@ -34,20 +34,25 @@ class ResidualBlock(nn.Module):
 
 
 class RussianDraughtsNet(nn.Module):
-    """Medium exact-legal-move AlphaZero network (~0.5M parameters).
+    """Exact-legal-move network. Only the default trunk supports RDNN.
 
     The policy head never assumes `from -> to` uniquely identifies a Russian
     draughts move. It scores each generated full move from source/destination,
     exact capture mask and cached move metadata.
     """
 
-    def __init__(self):
+    def __init__(self, *, blocks=RESIDUAL_BLOCKS, channels=CHANNELS):
         super().__init__()
-        self.stem = nn.Conv2d(INPUT_PLANES, CHANNELS, 3, padding=1, bias=True)
-        self.blocks = nn.ModuleList([ResidualBlock() for _ in range(RESIDUAL_BLOCKS)])
-        self.value_fc1 = nn.Linear(CHANNELS, VALUE_HIDDEN)
+        if (blocks, channels) not in ((6, 64), (10, 128), (15, 128)):
+            raise ValueError("unsupported network size")
+        self.channels = channels
+        self.policy_features = 4 * channels + 104
+        self.register_buffer("cells", PLAYABLE_CELLS.clone(), persistent=False)
+        self.stem = nn.Conv2d(INPUT_PLANES, channels, 3, padding=1, bias=True)
+        self.blocks = nn.ModuleList([ResidualBlock(channels) for _ in range(blocks)])
+        self.value_fc1 = nn.Linear(channels, VALUE_HIDDEN)
         self.value_fc2 = nn.Linear(VALUE_HIDDEN, 3)
-        self.policy_fc1 = nn.Linear(POLICY_FEATURES, POLICY_HIDDEN)
+        self.policy_fc1 = nn.Linear(self.policy_features, POLICY_HIDDEN)
         self.policy_fc2 = nn.Linear(POLICY_HIDDEN, 1)
 
     def trunk(self, states):
@@ -58,7 +63,7 @@ class RussianDraughtsNet(nn.Module):
 
     def forward(self, states, owners, from_sq, to_sq, capmask, meta):
         feat = self.trunk(states)
-        cells = PLAYABLE_CELLS.to(feat.device)
+        cells = self.cells
         flat = feat.flatten(2)  # [B,C,64]
         playable = flat.index_select(2, cells)  # [B,C,32]
         global_feat = playable.mean(dim=2)
@@ -68,8 +73,8 @@ class RussianDraughtsNet(nn.Module):
             return value_logits, feat.new_empty((0,))
 
         move_playable = playable.index_select(0, owners)  # [M,C,32]
-        gather_from = from_sq.view(-1, 1, 1).expand(-1, CHANNELS, 1)
-        gather_to = to_sq.view(-1, 1, 1).expand(-1, CHANNELS, 1)
+        gather_from = from_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
+        gather_to = to_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
         from_feat = move_playable.gather(2, gather_from).squeeze(2)
         to_feat = move_playable.gather(2, gather_to).squeeze(2)
         cap_count = capmask.sum(dim=1, keepdim=True).clamp_min(1.0)
@@ -81,7 +86,7 @@ class RussianDraughtsNet(nn.Module):
             [move_global, from_feat, to_feat, captured_feat, from_1h, to_1h, capmask, meta],
             dim=1,
         )
-        assert policy_features.shape[1] == POLICY_FEATURES
+        assert policy_features.shape[1] == self.policy_features
         policy_logits = self.policy_fc2(F.relu(self.policy_fc1(policy_features))).squeeze(1)
         return value_logits, policy_logits
 
@@ -95,3 +100,40 @@ def initialize_bootstrap(model: nn.Module, seed: int = 20260922) -> None:
                 fan_in, _ = nn.init._calculate_fan_in_and_fan_out(module.weight)
                 bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
                 nn.init.uniform_(module.bias, -bound, bound)
+
+
+def from_parameters(state):
+    blocks = sum(name.startswith("blocks.") and name.endswith(".conv1.weight") for name in state)
+    return RussianDraughtsNet(blocks=blocks, channels=state["stem.weight"].shape[0])
+
+
+@torch.no_grad()
+def grow_network(old, blocks, channels):
+    """Preserve old channels exactly and initialize extra features asymmetrically."""
+    c = old.channels
+    if blocks < len(old.blocks) or channels < c:
+        raise ValueError("cannot shrink an existing network")
+    if (blocks, channels) == (len(old.blocks), c):
+        return old
+    new = RussianDraughtsNet(blocks=blocks, channels=channels).to(old.stem.weight)
+    new.stem.weight[:c].copy_(old.stem.weight)
+    new.stem.bias[:c].copy_(old.stem.bias)
+    for src, dst in zip(old.blocks, new.blocks):
+        for a, b in ((src.conv1, dst.conv1), (src.conv2, dst.conv2)):
+            b.weight[:c, :c].copy_(a.weight)
+            b.weight[:c, c:].zero_()
+            b.bias[:c].copy_(a.bias)
+    for extra in list(new.blocks)[len(old.blocks):]:
+        extra.conv2.weight.zero_()
+        extra.conv2.bias.zero_()
+    new.value_fc1.weight.zero_()
+    new.value_fc1.weight[:, :c].copy_(old.value_fc1.weight)
+    new.policy_fc1.weight.zero_()
+    for i in range(4):
+        new.policy_fc1.weight[:, i*channels:i*channels+c].copy_(
+            old.policy_fc1.weight[:, i*c:(i+1)*c])
+    new.policy_fc1.weight[:, 4*channels:].copy_(old.policy_fc1.weight[:, 4*c:])
+    for name in ("policy", "value"):
+        getattr(new, name+"_fc1").bias.copy_(getattr(old, name+"_fc1").bias)
+        getattr(new, name+"_fc2").load_state_dict(getattr(old, name+"_fc2").state_dict())
+    return new.train(old.training)

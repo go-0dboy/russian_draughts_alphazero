@@ -1,0 +1,19 @@
+[Unit]
+Description=Russian draughts AlphaZero training
+Requires=docker.service
+After=docker.service
+RequiresMountsFor=/home/go_0dboy/az-training /mnt/ai-models
+StartLimitIntervalSec=1800
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker run --rm --name draughts-training --gpus all --user ${AZ_UID}:${AZ_GID} -v /home/go_0dboy/az-training:/data draughts-selfplay:0.34 python -u python/auto_train.py /data --until 12 --every 5 --pairs 100 --reserve 5
+EnvironmentFile=/etc/az-training.env
+ExecStop=/usr/bin/docker stop -t 30 draughts-training
+Restart=on-failure
+RestartSec=120
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

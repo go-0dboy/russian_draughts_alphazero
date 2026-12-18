@@ -95,12 +95,12 @@ print("validation weighting is batch-size invariant: OK")
 
 # Fake immutable replay metadata: path, samples, policies, family, version, crc, mtime.
 info100 = [
-    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i, str(i))
     for i in range(100)
 ]
 train100, val100 = split_shards(info100, 0.10, 123456)
 info110 = info100 + [
-    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i, str(i))
     for i in range(100, 110)
 ]
 train110, val110 = split_shards(info110, 0.10, 123456)
@@ -157,6 +157,13 @@ with tempfile.TemporaryDirectory(prefix="rdz-lru-") as td:
         p = Path(td) / f"game_{i:03}.rdz"
         write_tiny_shard(p, i)
         paths.append(p)
+    from train import shard_info, make_dataset
+    checked = shard_info(paths, 0, 0)
+    assert len({x[7] for x in checked}) == 1
+    compact = make_dataset(checked, 2)
+    assert len(compact) == len(paths) and not compact.indices
+    assert compact[-1]["value"] == compact[len(paths)-1]["value"]
+    compact.close()
     ds = MixedReplayDataset(paths, max_open_shards=2, prevalidated=False)
     for i in range(len(ds)):
         _ = ds[i]
@@ -176,3 +183,148 @@ if validate_best_checkpoint(
 ):
     raise SystemExit("foreign best checkpoint lineage accepted")
 print("checkpoint lineage guard: OK")
+
+# CI builds the real Rust worker before running this test.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+engine = Path(__file__).resolve().parents[1] / "target/release/examples/nn_selfplay_shared"
+if engine.is_file():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        cmd = [sys.executable, str(Path(__file__).with_name("auto_train.py")), temp,
+               "--bootstrap", "--engine", str(engine), "--device", "cpu",
+               "--workers", "2", "--sims", "8", "--games", "6", "--chunk", "6",
+               "--window", "10", "--validation", "0", "--minimum", "0.1", "--until", "3"]
+        env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        subprocess.run(cmd, check=True, env=env, timeout=300)
+        state = root / "auto-test/state.json"
+        saved = state.read_bytes()
+        assert json.loads(saved)["latest"] == 3
+        assert json.loads(saved)["config"]["temperature_plies"] == 20
+        assert "temperature_plies=20" in next((root / "auto-test").rglob("worker.meta")).read_text()
+        budget = json.loads(saved)["budget"]
+        assert budget["source"] == 2 and budget["fresh"] == budget["samples"] < budget["window"]
+        assert budget["steps"] == math.ceil(budget["samples"]/256)
+        subprocess.run(cmd, check=True, env=env, timeout=60)
+        assert state.read_bytes() == saved
+        shard_path = next((root / "auto-test").rglob("*.rdz"))
+        original = shard_path.read_bytes()
+        shard_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        failed = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60)
+        assert failed.returncode and "replay changed" in failed.stderr
+        assert state.read_bytes() == saved
+        shard_path.write_bytes(original)
+        assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
+        print("automatic training v1 -> v2 -> v3 and restart OK")
+
+        # Use distinct real trained weights for both colours in a paired arena.
+        repo = engine.parents[3]
+        subprocess.run(["cargo", "build", "--release", "--example", "nn_match"],
+                       cwd=repo, check=True)
+        arena = engine.with_name("nn_match")
+        a = root / "auto-test/v000003/model.rdnn"
+        b = root / "auto-test/v000002/model.rdnn"
+        def match(first, second, torch_backend):
+            arena_env = env.copy()
+            arena_env.pop("AZ_TORCH_DEVICE", None)
+            if torch_backend:
+                arena_env.update(AZ_TORCH_DEVICE="cpu", AZ_TORCH_BATCH="16")
+            log = subprocess.check_output([arena, first, second, "8", "2", "4", "20261220", "2"],
+                                          env=arena_env, cwd=repo, text=True, timeout=180)
+            result = json.loads(log.splitlines()[-1])
+            print("arena smoke", result)
+            assert result["a_crc"] != result["b_crc"]
+            assert result["pairs"] == sum(result["pentanomial"]) == 2
+            assert result["wins"] + result["losses"] + result["draws"] == 4
+            assert result["aborted"] == 0
+            assert (result["backend"] == "torch-cpu") == torch_backend
+            return result
+        match(a, b, False)
+        forward = match(a, b, True)
+        reverse = match(b, a, True)
+        assert forward["a_crc"] == reverse["b_crc"]
+        assert forward["pentanomial"] == reverse["pentanomial"][::-1]
+
+        # Simulate a reboot after training, before the v3 arena was committed.
+        interrupted = json.loads(saved)
+        interrupted["pending_pairs"] = 2
+        state.write_text(json.dumps(interrupted))
+        cmd[-1] = "4"
+        subprocess.run(cmd + ["--arena", str(arena), "--every", "1", "--pairs", "2"], check=True, env=env, timeout=240)
+        resumed = json.loads(state.read_text())
+        assert resumed["latest"] == 4 and resumed["champion"] == 2
+        assert "pending_pairs" not in resumed
+        assert (root / "auto-test/v000003/arena.json").is_file()
+        history = json.loads((root / "auto-test/progress.json").read_text())["history"]
+        assert [r["version"] for r in history] == [2, 3, 4]
+        assert history[-1]["parent"]["opponent"] == 3 and history[-1]["arena"]["opponent"] == 2
+        assert history[-1]["checks_without_promotion"] == 2 and history[-1]["games_hour"] > 0
+        assert history[-1]["samples_sec"] > 0 and history[-1]["loss_kind"] == "train"
+        print("pending arena recovered, champion retained, learner advanced to v4")
+
+        # Exercise the actual production entry point with a real generated v2.
+        import shutil
+        (root/"models").mkdir()
+        (root/"checkpoints").mkdir()
+        shutil.copyfile(b, root/"models/candidate_v2.rdnn")
+        shutil.copyfile(b.with_name("train.best.pt"), root/"checkpoints/gen002.best.pt")
+        shutil.copytree(b.parent/"part00000000", root/"replay/run_gen001")
+        from server_check import check
+        assert check(root, "cpu")["unique_gen001"] > 0
+        cmd.remove("--bootstrap")
+        cmd[3:3] = ["--grow-at", "3=10x128", "--grow-at", "5=15x128"]
+        cmd[-1] = "3"
+        subprocess.run(cmd, check=True, env=env, timeout=180)
+        production = json.loads((root/"auto34/state.json").read_text())
+        assert production["latest"] == 3 and production["champion"] == 2
+        assert production["performance"]["architecture"] == "10x128"
+        assert production["champion_sha256"] == interrupted["champion_sha256"]
+        wide = root / "auto34/v000003/model.rdnn"
+        match(wide, b, True)
+        short = subprocess.run([engine, wide, root/"wide", "2", "4", "2", "123", "wide", "1", "1", "0"],
+                       cwd=repo, env=dict(env, AZ_TORCH_DEVICE="cpu"), capture_output=True, text=True, timeout=120)
+        assert short.returncode == 1, (short.stdout, short.stderr)
+        summary = json.loads(short.stdout.splitlines()[-1])
+        assert summary["errors"] == 0 and summary["truncated"] == 2
+        print("production v2 import and v3 handoff OK")
+        output = subprocess.check_output([
+            sys.executable, str(repo/"python/architecture_bench.py"), str(root/"replay/run_gen001"),
+            "--device", "cpu", "--batch", "2", "--warmup", "1", "--steps", "1"
+        ], env=env, text=True, timeout=180)
+        rows = [json.loads(line) for line in output.splitlines()]
+        assert len({r["batch_sha256"] for r in rows}) == 1
+        assert [(r["blocks"], r["channels"]) for r in rows] == [(6,64), (10,128), (15,128)]
+        assert all(r["training"]["positions_sec"] > 0 and r["inference"]["positions_sec"] > 0 for r in rows)
+        print("architecture sizes", [r["parameters"] for r in rows])
+
+from test_arena_control import test_control
+test_control()
+
+from test_budget import test_budget
+test_budget()
+from train import make_loader
+for count in (3, 7, 19):
+    def indices():
+        loader = make_loader(list(range(7)), 4, True, 42, samples=count)
+        return list(loader.sampler)
+    draws = indices()
+    assert draws == indices() and len(draws) == count
+    assert len(set(draws[:7])) == min(7,count)
+print("budget sampler reproducibility OK")
+
+if engine.is_file():
+    from test_benchmark import test_benchmark
+    subprocess.run(["cargo", "build", "--example", "nn_bench"], cwd=engine.parents[3], check=True)
+    test_benchmark(engine.parents[3])
+
+from test_progress import test_progress
+test_progress()
+
+from test_architecture import test_architecture, test_growth
+test_architecture()
+test_growth()

@@ -559,7 +559,34 @@ impl SearchOutcome {
     }
 }
 
+/// Optional heuristic for unresolved interior leaves only. Never labels a game.
+#[derive(Default)]
+pub struct NeuralLeafCutoff {
+    pub cutoffs: u64,
+}
+
+impl Adjudicator for NeuralLeafCutoff {
+    fn cache_epoch(&self) -> CacheEpoch {
+        CacheEpoch::new(0x4e4e_4355_544f_4646, 1)
+    }
+
+    fn adjudicate(&mut self, _: &Game, _: EndgameAdjudication) -> Option<SearchOutcome> {
+        None
+    }
+
+    fn use_neural_leaf(&mut self, reason: EndgameAdjudication) -> bool {
+        if reason != EndgameAdjudication::LoneKingOnBigRoadFiveMoveRule {
+            return false;
+        }
+        self.cutoffs += 1;
+        true
+    }
+}
+
 pub trait Adjudicator {
+    /// Opt in only for unresolved non-root leaves. Include policy in cache_epoch.
+    fn use_neural_leaf(&mut self, _reason: EndgameAdjudication) -> bool { false }
+
     fn cache_epoch(&self) -> CacheEpoch;
 
     fn adjudicate(
@@ -959,9 +986,7 @@ impl<'a> MctsEngine<'a> {
 
     #[inline(always)]
     fn random_open01(&mut self) -> f64 {
-        // 53 random mantissa bits, strictly inside (0, 1).
-        let bits = self.next_random_u64() >> 11;
-        (bits as f64 + 0.5) * (1.0 / 9007199254740992.0)
+        open_unit(self.next_random_u64())
     }
 
     fn random_standard_normal(&mut self) -> f64 {
@@ -1514,7 +1539,7 @@ impl<'a> MctsEngine<'a> {
         game: &Game,
         node_id: NodeId,
         depth: usize,
-        expand_node: bool,
+        mut expand_node: bool,
         adjudicator: &mut A,
         stats: &mut SearchStats,
         workspace: &mut BatchSearchWorkspace<'_>,
@@ -1532,6 +1557,12 @@ impl<'a> MctsEngine<'a> {
                 self.backup_leaf(depth, outcome.value());
                 return Ok(BatchCollectResult::Completed);
             }
+            GameStatus::NeedsAdjudication(reason)
+                if depth > 0 && adjudicator.use_neural_leaf(reason) => {
+                // Follow the normal depth-cutoff path, including NN cache and
+                // virtual visit rollback. Never mark this node terminal.
+                expand_node = false;
+            }
             GameStatus::NeedsAdjudication(reason) => {
                 let outcome = adjudicator
                     .adjudicate(game, reason)
@@ -1547,7 +1578,7 @@ impl<'a> MctsEngine<'a> {
         }
 
         debug_assert!(move_count > 0);
-        let current_claimable = matches!(status, GameStatus::ClaimableDraw(_));
+        let current_claimable = game.threefold_claim_available();
         let mut claim_words = [0u64; 4];
         if !current_claimable {
             let mut i = 0usize;
@@ -1968,7 +1999,7 @@ impl<'a> MctsEngine<'a> {
             }
 
             if depth >= self.config.max_depth as usize || depth >= MAX_SEARCH_DEPTH {
-                let value = match self.evaluate_cutoff(game, evaluator, adjudicator, stats) {
+                let value = match self.evaluate_cutoff(game, depth, evaluator, adjudicator, stats) {
                     Ok(v) => v,
                     Err(e) => {
                         self.restore_game(game, depth);
@@ -1982,7 +2013,7 @@ impl<'a> MctsEngine<'a> {
             }
 
             if !node.is_expanded() {
-                let value = match self.expand_node(game, current, evaluator, adjudicator, stats) {
+                let value = match self.expand_node(game, current, depth, evaluator, adjudicator, stats) {
                     Ok(v) => v,
                     Err(e) => {
                         self.restore_game(game, depth);
@@ -1998,7 +2029,7 @@ impl<'a> MctsEngine<'a> {
             // Evaluate the current state as a leaf and keep accumulated search
             // statistics instead of aborting the complete search.
             if game.history().remaining_capacity() == 0 {
-                let value = match self.evaluate_cutoff(game, evaluator, adjudicator, stats) {
+                let value = match self.evaluate_cutoff(game, depth, evaluator, adjudicator, stats) {
                     Ok(v) => v,
                     Err(e) => {
                         self.restore_game(game, depth);
@@ -2072,6 +2103,7 @@ impl<'a> MctsEngine<'a> {
         &mut self,
         game: &Game,
         node_id: NodeId,
+        depth: usize,
         evaluator: &mut E,
         adjudicator: &mut A,
         stats: &mut SearchStats,
@@ -2085,6 +2117,10 @@ impl<'a> MctsEngine<'a> {
                 self.arena.set_terminal(node_id, outcome);
                 stats.expansions = stats.expansions.saturating_add(1);
                 return Ok(outcome.value());
+            }
+            GameStatus::NeedsAdjudication(reason)
+                if depth > 0 && adjudicator.use_neural_leaf(reason) => {
+                return self.neural_cutoff(game, evaluator, move_count, stats);
             }
             GameStatus::NeedsAdjudication(reason) => {
                 let outcome = adjudicator
@@ -2226,6 +2262,7 @@ impl<'a> MctsEngine<'a> {
     fn evaluate_cutoff<E: Evaluator, A: Adjudicator>(
         &mut self,
         game: &Game,
+        depth: usize,
         evaluator: &mut E,
         adjudicator: &mut A,
         stats: &mut SearchStats,
@@ -2236,6 +2273,8 @@ impl<'a> MctsEngine<'a> {
             GameStatus::Finished(result) => {
                 return Ok(outcome_from_game_result(game, result).value());
             }
+            GameStatus::NeedsAdjudication(reason)
+                if depth > 0 && adjudicator.use_neural_leaf(reason) => {}
             GameStatus::NeedsAdjudication(reason) => {
                 return adjudicator
                     .adjudicate(game, reason)
@@ -2246,8 +2285,14 @@ impl<'a> MctsEngine<'a> {
         }
 
         debug_assert!(move_count > 0);
+        self.neural_cutoff(game, evaluator, move_count, stats)
+    }
+
+    fn neural_cutoff<E: Evaluator>(
+        &mut self, game: &Game, evaluator: &mut E, move_count: usize, stats: &mut SearchStats,
+    ) -> Result<f32, SearchError> {
         let wdl = self.load_or_evaluate(game, evaluator, move_count, stats)?;
-        let mut claimable = matches!(status, GameStatus::ClaimableDraw(_));
+        let mut claimable = game.threefold_claim_available();
         if !claimable {
             let mut i = 0usize;
             while i < move_count {
@@ -2528,4 +2573,15 @@ fn normalize_priors(priors: &mut [f32]) -> Result<(), EvaluationError> {
         i += 1;
     }
     Ok(())
+}
+
+/// Midpoints of 2^52 bins. With 53 bits the largest midpoint rounds to 1.
+pub(crate) fn open_unit(raw: u64) -> f64 {
+    ((raw >> 12) as f64 + 0.5) * (1.0 / 4503599627370496.0)
+}
+
+#[test]
+fn sampling_endpoints_are_excluded() {
+    assert!(open_unit(0) > 0.0);
+    assert!(open_unit(u64::MAX) < 1.0);
 }

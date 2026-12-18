@@ -16,6 +16,7 @@ pub mod selfplay;
 pub mod dataset;
 pub mod nn;
 pub mod shared_inference;
+pub mod python_inference;
 pub mod version;
 
 pub use version::{ENGINE_ID, ENGINE_NAME, ENGINE_PACKAGE, ENGINE_VERSION};
@@ -692,6 +693,7 @@ const fn is_promotion_square(side: Side, sq: u8) -> bool {
 }
 
 pub mod game;
+pub mod endgame;
 pub use game::{AutomaticDrawReason, DrawClaim, EndgameAdjudication, Game, GameHistory, GameResult, GameStatus, GameUndo, PositionKey, RuleCounters, SearchKey, MAX_GAME_PLIES};
 pub use hash::ZobristHash;
 pub use tt::{EvalBucket, EvaluationCache, EvaluationPayload, InsertResult, PolicyArena, PolicyArenaError, TranspositionTable, TtBucket, TtEntry, TT_WAYS, INVALID_NODE_ID, INVALID_POLICY_SLOT, MAX_POLICY_VALUES};
@@ -700,4 +702,4 @@ pub use mcts::{Adjudicator, ArenaError, BatchAsEvaluator, BatchEvaluationRequest
 pub use selfplay::{run_self_play, run_self_play_batched, PolicyTarget, SelfPlayBuffer, SelfPlayBufferError, SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayResult, SelfPlayStats, SelfPlayStopReason, TrainingSample, TRAINING_FLAG_BOARD_POLICY_VALID, TRAINING_FLAG_HAS_DRAW_CLAIM, TRAINING_VALUE_UNSET};
 
 pub use dataset::{read_dataset, write_dataset, DatasetError, DatasetHeader, DatasetMetadata, DATASET_FORMAT_VERSION, DATASET_HEADER_SIZE, DATASET_POLICY_SIZE, DATASET_SAMPLE_SIZE};
-pub use nn::{best_cpu_backend, encode_state, load_model, model_weight_count, CpuBackendKind, CpuNetwork, ModelError, ModelHeader, NN_ARCHITECTURE_ID, NN_BOARD, NN_CELLS, NN_CHANNELS, NN_CPU_BATCH, NN_INPUT_PLANES, NN_MODEL_FORMAT_VERSION, NN_POLICY_FEATURES, NN_POLICY_HIDDEN, NN_RESIDUAL_BLOCKS, NN_VALUE_HIDDEN, NN_WEIGHT_COUNT};
+pub use nn::{best_cpu_backend, encode_state, load_model, read_model, Architecture, model_weight_count, CpuBackendKind, CpuNetwork, ModelError, ModelHeader, NN_ARCHITECTURE_ID, NN_BOARD, NN_CELLS, NN_CHANNELS, NN_CPU_BATCH, NN_INPUT_PLANES, NN_MODEL_FORMAT_VERSION, NN_POLICY_FEATURES, NN_POLICY_HIDDEN, NN_RESIDUAL_BLOCKS, NN_VALUE_HIDDEN, NN_WEIGHT_COUNT};

@@ -4,11 +4,11 @@ use std::thread;
 use std::time::Instant;
 
 use russian_draughts_engine::{
-    best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchSearchWorkspace,
+    best_cpu_backend, generate_moves, read_model, BatchEvaluationRequest, BatchSearchWorkspace,
     CpuNetwork, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode, MctsScratch,
-    ModelHeader, Move, NoAdjudicator, PendingEvaluation, SearchDecision, SearchError,
+    BatchEvaluator, SharedInferenceHub, SharedInferenceConfig, ModelHeader, Move, endgame::RoadArbiter, PendingEvaluation, SearchDecision, SearchError,
     SearchOutcome, Side, TtBucket, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE,
-    MAX_GAME_PLIES, MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
+    MAX_GAME_PLIES, MAX_SEARCH_DEPTH,
 };
 
 const BATCH: usize = 8;
@@ -117,23 +117,16 @@ fn map_terminal(outcome: SearchOutcome, side_to_move: Side, a_side: Side) -> Are
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pair_worker(
+fn run_pair_worker<E: BatchEvaluator>(
     worker_id: usize,
     next_pair: &AtomicU32,
     game_pairs: u32,
-    aw: &[f32],
-    ah: ModelHeader,
-    bw: &[f32],
-    bh: ModelHeader,
+    mut a_eval: E,
+    mut b_eval: E,
     simulations: u32,
     opening_plies: usize,
     seed: u64,
 ) -> Vec<PairResult> {
-    // Every worker owns all mutable inference/search state. Model weights are
-    // immutable and therefore safely shared by reference between workers.
-    let mut a_eval = CpuNetwork::new(aw, ah).expect("cannot construct model A");
-    let mut b_eval = CpuNetwork::new(bw, bh).expect("cannot construct model B");
-
     let mut a_nodes = vec![MctsNode::EMPTY; 32768];
     let mut a_edges = vec![MctsEdge::EMPTY; 262144];
     let mut a_tt = vec![TtBucket::EMPTY; 16384];
@@ -187,7 +180,7 @@ fn run_pair_worker(
         &mut path_edges,
     )
     .expect("invalid workspace");
-    let mut adjudicator = NoAdjudicator;
+    let mut adjudicator = RoadArbiter::default();
     let mut results = Vec::new();
 
     loop {
@@ -240,22 +233,12 @@ fn run_pair_worker(
 
                 let result = match search {
                     Ok(r) if r.stop_reason.is_none() => r,
-                    Ok(_) => {
-                        outcome = ArenaOutcome::Aborted;
-                        break;
-                    }
+                    Ok(r) => panic!("pair {pair}: incomplete search {:?}", r.stop_reason),
                     Err(SearchError::AdjudicationRequired(_)) => {
                         outcome = ArenaOutcome::Aborted;
                         break;
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "воркер {worker_id:02}, пара {pair:03}: ошибка поиска: {:?}",
-                            e
-                        );
-                        outcome = ArenaOutcome::Aborted;
-                        break;
-                    }
+                    Err(e) => panic!("worker {worker_id}, pair {pair}: search error {e:?}"),
                 };
 
                 match result.decision {
@@ -315,20 +298,27 @@ fn main() {
         .max(1);
     let pair_workers = requested_pair_workers.min(game_pairs.max(1) as usize);
 
-    let mut aw = vec![0.0f32; NN_WEIGHT_COUNT];
-    let mut bw = vec![0.0f32; NN_WEIGHT_COUNT];
-    let ah = load_model(
-        &mut File::open(&a_path).expect("cannot open model A"),
-        &mut aw,
-    )
+    let (ah, aw) = read_model(&mut File::open(&a_path).expect("cannot open model A"))
     .expect("invalid model A");
-    let bh = load_model(
-        &mut File::open(&b_path).expect("cannot open model B"),
-        &mut bw,
-    )
+    let (bh, bw) = read_model(&mut File::open(&b_path).expect("cannot open model B"))
     .expect("invalid model B");
 
     let started = Instant::now();
+    assert!(game_pairs > 0 && game_pairs <= u32::MAX / 2 && simulations >= 2);
+    let hubs = std::env::var("AZ_TORCH_DEVICE").ok().map(|device| {
+        assert!(matches!(device.as_str(), "cpu" | "cuda"));
+        let python = std::env::var("AZ_PYTHON").unwrap_or_else(|_| "python3".into());
+        let script = std::env::var("AZ_TORCH_SCRIPT").unwrap_or_else(|_| "python/inference_worker.py".into());
+        let batch = std::env::var("AZ_TORCH_BATCH").unwrap_or_else(|_| "128".into())
+            .parse::<usize>().expect("invalid AZ_TORCH_BATCH");
+        assert!(batch >= BATCH);
+        let spawn = |path: &str, header: ModelHeader| SharedInferenceHub::spawn_python(
+            &python, std::path::Path::new(&script), std::path::Path::new(path),
+            header, &device, pair_workers as usize, batch,
+            SharedInferenceConfig { coalesce_micros: 1000 },
+        ).expect("cannot start arena inference service");
+        (spawn(&a_path, ah), spawn(&b_path, bh))
+    });
     let next_pair = AtomicU32::new(0);
     let aw = aw.as_slice();
     let bw = bw.as_slice();
@@ -337,24 +327,25 @@ fn main() {
         let mut handles = Vec::with_capacity(pair_workers);
         for worker_id in 0..pair_workers {
             let next_pair = &next_pair;
+            let clients = hubs.as_ref().map(|(a,b)| (
+                a.client(worker_id as usize).expect("model A slot"),
+                b.client(worker_id as usize).expect("model B slot"),
+            ));
             let builder = thread::Builder::new()
                 .name(format!("arena-pair-{worker_id:02}"))
                 .stack_size(ARENA_THREAD_STACK_BYTES);
             handles.push(
                 builder
                     .spawn_scoped(scope, move || {
-                        run_pair_worker(
-                            worker_id,
-                            next_pair,
-                            game_pairs,
-                            aw,
-                            ah,
-                            bw,
-                            bh,
-                            simulations,
-                            opening_plies,
-                            seed,
-                        )
+                        if let Some((a, b)) = clients {
+                            run_pair_worker(worker_id, next_pair, game_pairs, a, b,
+                                simulations, opening_plies, seed)
+                        } else {
+                            let a = CpuNetwork::new(aw, ah).expect("cannot construct model A");
+                            let b = CpuNetwork::new(bw, bh).expect("cannot construct model B");
+                            run_pair_worker(worker_id, next_pair, game_pairs, a, b,
+                                simulations, opening_plies, seed)
+                        }
                     })
                     .expect("cannot spawn arena pair worker"),
             );
@@ -378,9 +369,15 @@ fn main() {
     let mut completed_pairs = 0u32;
     let mut pair_score_sum = 0.0f64;
 
+    let mut pentanomial = [0u32; 5];
     for result in &pair_results {
+        let missing = result.games.iter().filter(|g| matches!(g, ArenaOutcome::Aborted)).count();
+        if missing > 0 {
+            aborted += missing as u32;
+            continue;
+        }
         let mut pair_score = 0.0f64;
-        let mut pair_complete = true;
+
         for &outcome in &result.games {
             match outcome {
                 ArenaOutcome::AWin => {
@@ -392,20 +389,25 @@ fn main() {
                     draws += 1;
                     pair_score += 0.5;
                 }
-                ArenaOutcome::Aborted => {
-                    aborted += 1;
-                    pair_complete = false;
-                }
+                ArenaOutcome::Aborted => unreachable!(),
             }
         }
-        if pair_complete {
+        {
+            pentanomial[(pair_score * 2.0) as usize] += 1;
             completed_pairs += 1;
             pair_score_sum += pair_score * 0.5;
         }
     }
 
     let checksum = result_checksum(&pair_results);
-    let backend = best_cpu_backend().name();
+    let backend = hubs.as_ref().map_or_else(|| best_cpu_backend().name(), |(a,_)| a.backend_name());
+    if let Some((a,b)) = &hubs {
+        for (name, hub) in [("A", a), ("B", b)] {
+            let stats = hub.stats();
+            println!("Сеть {name}: оценок {}, пакетов {}, средний пакет {:.2}",
+                stats.evaluations, stats.backend_batches, stats.average_batch());
+        }
+    }
     println!("Арена NN русских шашек v{}", russian_draughts_engine::ENGINE_VERSION);
     println!(
         "Модель A           : {a_path} (v{}, {backend})",
@@ -421,28 +423,20 @@ fn main() {
     println!("Параллельных пар   : {pair_workers}");
     println!("Парных партий      : {}", game_pairs * 2);
     println!("Победы A / ничьи / победы B: {a_wins} / {draws} / {b_wins}");
+    println!("Pentanomial: {pentanomial:?}");
     println!("Прервано           : {aborted}");
     println!("Checksum результатов: 0x{checksum:016x}");
     if completed_pairs != 0 {
         let n = completed_pairs as f64;
         let mean = pair_score_sum / n;
-        // Wilson-style interval over paired scores. Pair scores are bounded in
-        // [0,1] and may be fractional because of draws. Unlike the old normal
-        // interval this never degenerates to [1,1] after a finite perfect run.
-        let z = 1.959963984540054f64;
-        let z2 = z * z;
-        let denom = 1.0 + z2 / n;
-        let center = (mean + z2 / (2.0 * n)) / denom;
-        let half = z
-            * ((mean * (1.0 - mean) / n + z2 / (4.0 * n * n)).max(0.0)).sqrt()
-            / denom;
         println!("Парный счёт A       : {:.3}", mean);
-        println!(
-            "95% интервал Wilson: [{:.3}, {:.3}] ({} полных пар)",
-            (center - half).max(0.0),
-            (center + half).min(1.0),
-            completed_pairs
-        );
+    }
+    println!("Завершено пар      : {completed_pairs} из {game_pairs}");
+    if completed_pairs == 0 {
+        std::process::exit(1);
     }
     println!("Общее время        : {:.3} с", started.elapsed().as_secs_f64());
+    let score = pair_score_sum / completed_pairs as f64;
+    println!(r#"{{"backend":"{backend}","a_crc":"{:08x}","b_crc":"{:08x}","pairs":{completed_pairs},"requested_pairs":{game_pairs},"wins":{a_wins},"draws":{draws},"losses":{b_wins},"aborted":{aborted},"pentanomial":{pentanomial:?},"score":{score},"checksum":"{checksum:016x}"}}"#,
+        ah.weights_crc32, bh.weights_crc32);
 }

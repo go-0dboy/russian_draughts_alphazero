@@ -3,6 +3,9 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import json
+from dataset_format import HEADER_SIZE
+from replay_split import window, split_shards, shard_identity, identity_text
 import math
 import os
 import random
@@ -11,16 +14,17 @@ from pathlib import Path
 
 import torch
 from torch.nn import functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
+from training_budget import plan
 
 from dataset_format import TrainingShard
 from torch_dataset import MixedReplayDataset, collate_training
-from model import RussianDraughtsNet, initialize_bootstrap
-from model_io import MODEL_FAMILY, export_rdnn, load_rdnn
+from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
+from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
 
 CHECKPOINT_FORMAT = 2
-SPLIT_SCHEMA = "stable-shard-hash-v1"
+SPLIT_SCHEMA = "trajectory-blake2-v3"
 
 
 def policy_loss(logits, visits, owners, policy_valid):
@@ -75,6 +79,8 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
         with TrainingShard(path) as shard:
             if shard.header.model_version < min_source_version:
                 continue
+            if not len(shard) or shard.has_unfinished:
+                raise ValueError(f"empty or unfinished replay: {path}")
             info.append((
                 path,
                 shard.header.sample_count,
@@ -82,7 +88,8 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
                 shard.header.model_family,
                 shard.header.model_version,
                 shard.header.payload_crc32,
-                path.stat().st_mtime_ns,
+                hashlib.sha256(shard._mmap[HEADER_SIZE:]).hexdigest(),
+                shard.trajectory_sha256,
             ))
     if not info:
         raise SystemExit("no replay shards remain after filtering")
@@ -90,57 +97,9 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
     if len(families) != 1:
         raise SystemExit(f"mixed model families in replay input: {sorted(families)}")
 
-    info.sort(key=lambda x: (x[6], str(x[0])))
-    if replay_window_shards > 0 and len(info) > replay_window_shards:
-        info = info[-replay_window_shards:]
-    return info
-
-
-def shard_identity(x):
-    # Logical game identity uses the trailing run/worker/file path components,
-    # so moving the whole project does not change the split while two distinct
-    # games with identical payload bytes still remain distinct samples.
-    path = Path(x[0])
-    logical = "/".join(path.parts[-3:]) if len(path.parts) >= 3 else path.name
-    return (logical, int(x[3]), int(x[4]), int(x[5]), int(x[1]), int(x[2]))
-
-
-def identity_text(identity) -> str:
-    logical, family, version, crc, samples, policies = identity
-    return f"{logical}|{family:016x}:{version}:{crc:08x}:{samples}:{policies}"
-
-
-def split_score(identity, seed: int) -> int:
-    h = hashlib.blake2b(digest_size=8, person=b"rdzsplit1")
-    h.update(int(seed & 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"))
-    h.update(identity_text(identity).encode("ascii"))
-    return int.from_bytes(h.digest(), "little")
-
-
-def split_shards(info, val_fraction: float, seed: int):
-    if len(info) < 2 or val_fraction <= 0.0:
-        return list(info), []
-
-    threshold = int(val_fraction * (1 << 64))
-    ranked = [(split_score(shard_identity(x), seed), x) for x in info]
-    train = [x for score, x in ranked if score >= threshold]
-    val = [x for score, x in ranked if score < threshold]
-
-    # Keep both sides non-empty for small replay windows while preserving a
-    # stable deterministic choice. Adding unrelated shards does not move any
-    # existing shard between train and validation.
-    if not val:
-        _score, chosen = min(ranked, key=lambda item: item[0])
-        train.remove(chosen)
-        val.append(chosen)
-    elif not train:
-        _score, chosen = max(ranked, key=lambda item: item[0])
-        val.remove(chosen)
-        train.append(chosen)
-
-    train.sort(key=lambda x: identity_text(shard_identity(x)))
-    val.sort(key=lambda x: identity_text(shard_identity(x)))
-    return train, val
+    if families != {MODEL_FAMILY}:
+        raise SystemExit("unsupported replay model family")
+    return window(info, replay_window_shards)
 
 
 def replay_manifest(info):
@@ -161,16 +120,20 @@ def make_dataset(info, max_open_shards):
     )
 
 
-def make_loader(ds, batch_size, shuffle, seed, num_workers=0, pin_memory=False):
+def make_loader(ds, batch_size, shuffle, seed, num_workers=0, pin_memory=False, samples=None):
     if len(ds) == 0:
         return None
     generator = torch.Generator()
     generator.manual_seed(seed)
+    sampler = None
+    if samples is not None:
+        sampler = RandomSampler(ds, replacement=False, num_samples=samples, generator=generator)
+        shuffle = False
     return DataLoader(
         ds,
         batch_size=batch_size,
-        shuffle=shuffle,
-        generator=generator if shuffle else None,
+        sampler=sampler, shuffle=shuffle,
+        generator=generator if shuffle or sampler is not None else None,
         collate_fn=collate_training,
         num_workers=num_workers,
         pin_memory=pin_memory,
@@ -336,8 +299,7 @@ def checkpoint_common(
 
 def validate_resume_replay(obj, manifest, train_manifest, val_manifest, split_seed):
     if int(obj.get("checkpoint_format", 0)) < CHECKPOINT_FORMAT:
-        print("WARNING: legacy checkpoint has no exact replay manifest; exact resume verification unavailable")
-        return
+        raise SystemExit("Legacy checkpoint lacks a verified split. Use --init-rdnn for a new run.")
     if obj.get("split_schema") != SPLIT_SCHEMA or int(obj.get("split_seed", -1)) != int(split_seed):
         raise SystemExit("resume checkpoint uses a different replay split schema/seed")
     checks = (
@@ -366,10 +328,12 @@ def main():
     print_banner("trainer")
     ap = argparse.ArgumentParser(description="Train Network N+1 from a bounded mixed replay window.")
     ap.add_argument("dataset", nargs="+", help="one or more immutable .rdz shards/directories")
+    ap.add_argument("--replay-ratio", type=float, help="samples per fresh training position")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--split-seed", type=int, default=20260922)
     ap.add_argument("--seed", type=int, default=20260922)
     ap.add_argument("--init-rdnn", help="parent .rdnn; starts fresh optimizer state")
     ap.add_argument("--resume", help="resume interrupted training of the SAME target version")
@@ -385,6 +349,8 @@ def main():
     ap.add_argument("--num-workers", type=int, default=0)
     ap.add_argument("--max-open-shards", type=int, default=32, help="mmap/FD LRU size per Dataset process")
     ap.add_argument("--best-checkpoint", help="best validation checkpoint; default: <checkpoint>.best.pt")
+    ap.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
+    ap.add_argument("--prior-games", type=Path, help="trajectory hashes excluded from validation")
     args = ap.parse_args()
 
     checkpoint_path = Path(args.checkpoint)
@@ -404,7 +370,11 @@ def main():
 
     replay_paths = expand_inputs(args.dataset)
     info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
-    train_info, val_info = split_shards(info, args.val_fraction, args.seed)
+    prior = set(json.loads(args.prior_games.read_text())) if args.prior_games else set()
+    train_info, val_info = split_shards(info, args.val_fraction, args.split_seed, prior)
+    print("prior games excluded from validation", len(info)-len(train_info)-len(val_info))
+    if not train_info or (args.val_fraction and not val_info):
+        raise SystemExit("Empty train/validation partition. Add more games or explicitly use --val-fraction 0 for smoke tests.")
     versions = sorted({x[4] for x in info})
     total_samples = sum(x[1] for x in info)
     total_policies = sum(x[2] for x in info)
@@ -414,7 +384,15 @@ def main():
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
-    model = RussianDraughtsNet().to(args.device)
+    source_path = args.resume or args.continue_checkpoint
+    if source_path:
+        obj = torch.load(source_path, map_location=args.device, weights_only=False)
+        model = from_parameters(obj["model"])
+    elif args.init_rdnn:
+        model = network_for_file(args.init_rdnn)
+    else:
+        model = RussianDraughtsNet()
+    model.to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start_epoch = 0
     parent_family = MODEL_FAMILY
@@ -426,8 +404,6 @@ def main():
     parent_run_id = None
 
     if args.resume or args.continue_checkpoint:
-        source_path = args.resume or args.continue_checkpoint
-        obj = torch.load(source_path, map_location=args.device, weights_only=False)
         if not isinstance(obj, dict) or "model" not in obj:
             raise SystemExit("checkpoint missing model state")
         model.load_state_dict(obj["model"])
@@ -447,7 +423,9 @@ def main():
             best_epoch = int(obj.get("best_epoch", 0))
             run_id = str(obj.get("run_id") or run_id)
             parent_run_id = obj.get("parent_run_id")
-            validate_resume_replay(obj, manifest, train_manifest, val_manifest, args.seed)
+            if obj.get("seed") != args.seed:
+                raise SystemExit("resume training seed mismatch")
+            validate_resume_replay(obj, manifest, train_manifest, val_manifest, args.split_seed)
             if "best_model" in obj:
                 best_model_state = obj["best_model"]
             else:
@@ -470,6 +448,15 @@ def main():
         initialize_bootstrap(model, args.seed)
         print("init network      : deterministic bootstrap initialization")
 
+    architecture = f"{len(model.blocks)}x{model.channels}"
+    if args.architecture not in ("auto", architecture):
+        if args.resume:
+            raise ValueError("cannot resize during resume")
+        model = grow_network(model, *map(int, args.architecture.split("x")))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        print(f"expanded {architecture} -> {args.architecture}, AdamW restarted")
+        architecture = args.architecture
+    print("architecture      :", architecture)
     if parent_family != MODEL_FAMILY:
         raise SystemExit(f"unsupported parent model family {parent_family:#x}")
     if args.model_version <= parent_version:
@@ -483,6 +470,12 @@ def main():
     print(f"replay mmap cache : {args.max_open_shards} shard(s)/dataset process")
     print(f"device            : {args.device}")
 
+    budget = None
+    if args.replay_ratio is not None:
+        if args.epochs != 1 or args.resume or not parent_version:
+            raise ValueError("budgeted update requires a parent, one epoch and no --resume")
+        budget = plan(train_info, parent_version, args.replay_ratio, args.batch_size)
+        print("Бюджет обучения", budget, flush=True)
     train_ds = make_dataset(train_info, args.max_open_shards)
     if len(train_ds) == 0:
         train_ds.close()
@@ -501,6 +494,7 @@ def main():
                 args.seed + epoch,
                 args.num_workers,
                 pin_memory,
+                samples=budget["samples"] if budget else None,
             )
             value_loss_sum = 0.0
             policy_loss_sum = 0.0
@@ -530,6 +524,8 @@ def main():
                 policy_samples += npol
                 steps += 1
 
+            if budget and (steps != budget["steps"] or value_samples != budget["samples"]):
+                raise RuntimeError("training budget mismatch")
             if steps == 0 or value_samples == 0:
                 raise RuntimeError("no completed samples available for training")
             train_value = value_loss_sum / value_samples
@@ -592,8 +588,10 @@ def main():
                 best_metric=best_metric,
                 best_epoch=best_epoch,
                 best_model=best_model_state,
-                split_seed=args.seed,
+                split_seed=args.split_seed,
             )
+            common["architecture"] = architecture
+            common["training_budget"] = budget
             latest_obj = dict(common)
             latest_obj["checkpoint_kind"] = "latest"
             latest_obj["best_checkpoint"] = str(best_checkpoint)

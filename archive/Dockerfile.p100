@@ -1,0 +1,7 @@
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir numpy==2.2.6 && pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
+COPY Cargo.toml .
+COPY python/ python/
+COPY models/bootstrap_a2_v1.rdnn models/
+CMD ["python", "python/check_network.py", "/reference.txt", "--gpu"]

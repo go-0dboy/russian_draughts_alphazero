@@ -5,11 +5,11 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use russian_draughts_engine::{
-    load_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
+    read_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
     best_cpu_backend, DatasetMetadata, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode,
-    MctsScratch, Move, NoAdjudicator, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
+    MctsScratch, Move, endgame::RoadArbiter, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
     SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayStopReason, TrainingSample, TtBucket, Wdl,
-    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH, NN_WEIGHT_COUNT,
+    DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH,
     SharedInferenceConfig, SharedInferenceHub, SharedInferenceClient, SHARED_MAX_CLIENTS,
 };
 
@@ -173,6 +173,9 @@ struct WorkerSummary {
     draws: u32,
     truncated: u32,
     adjudication: u32,
+    leaf_cutoffs: u64,
+    proved: u64,
+    proof_nodes: u64,
     errors: u32,
     samples: u64,
     policies: u64,
@@ -225,14 +228,18 @@ fn run_worker(
     base_seed: u64,
     run_id: String,
     worker_id: u32,
+    inference: String,
 ) -> WorkerSummary {
     let run_dir = replay_root.join(format!("run_{run_id}"));
     let worker_dir = run_dir.join(format!("worker_{worker_id:04}"));
     create_dir_all(&worker_dir).expect("cannot create replay worker directory");
+    let temperature_plies = std::env::var("AZ_TEMPERATURE_PLIES")
+        .map(|s| s.parse::<u16>().expect("invalid AZ_TEMPERATURE_PLIES"))
+        .unwrap_or(SelfPlayConfig::default().temperature_plies);
     let meta = format!(
         "format=2\nrun_id={run_id}\nworker_id={worker_id}\nmodel_family=0x{:016x}\nmodel_version={}\n\
          simulations_per_move={simulations}\nmax_plies={max_plies}\nbase_seed=0x{base_seed:016x}\n\
-         seed_schema=logical_game_v2\ninference=shared_cpu\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
+         root_proof=road_v1\ninterior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v3\ninference={inference}\ntemperature=1.0\ntemperature_plies={temperature_plies}\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
@@ -261,7 +268,7 @@ fn run_worker(
     ).expect("invalid workspace");
     let mut samples = vec![TrainingSample::EMPTY; max_plies as usize + 1];
     let mut policies = vec![PolicyTarget::EMPTY; (max_plies as usize + 1) * DEFAULT_MOVE_BUFFER_CAPACITY];
-    let mut adjudicator = NoAdjudicator;
+    let mut adjudicator = RoadArbiter::default();
     let mut summary = WorkerSummary::default();
 
     for game_id in game_ids {
@@ -278,6 +285,7 @@ fn run_worker(
             SelfPlayConfig {
                 simulations_per_move: simulations,
                 max_plies,
+                temperature_plies,
                 seed: game_seed,
                 ..SelfPlayConfig::default()
             },
@@ -352,7 +360,29 @@ fn run_worker(
             }
         }
     }
+    summary.proved = adjudicator.proved;
+    summary.proof_nodes = adjudicator.nodes;
+    summary.leaf_cutoffs = adjudicator.cutoffs;
     summary
+}
+
+fn parse_selected_ids(raw: &str, games: u32) -> Result<Vec<u64>, &'static str> {
+    let mut ids = raw.split(',').map(|item| item.trim().parse::<u64>())
+        .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid AZ_GAME_IDS")?;
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate game ID"); }
+    if ids.len() != games as usize || ids.last() == Some(&u64::MAX) {
+        return Err("AZ_GAME_IDS must contain exactly games distinct IDs below u64::MAX");
+    }
+    Ok(ids)
+}
+
+#[test]
+fn diagnostic_ids_are_unique_and_complete() {
+    assert_eq!(parse_selected_ids("92,26,59", 3).unwrap(), vec![26,59,92]);
+    assert!(parse_selected_ids("1,1", 2).is_err());
+    assert!(parse_selected_ids("2,", 2).is_err());
+    assert!(parse_selected_ids("1,2", 3).is_err());
 }
 
 fn main() {
@@ -371,30 +401,53 @@ fn main() {
     let coalesce_micros: u64 = parse_arg(10, "coalesce_micros", 50);
     if !valid_run_id(&run_id) { panic!("run_id может содержать только A-Z a-z 0-9 - _"); }
     if workers == 0 || services == 0 || services > workers { panic!("требуется 1 <= services <= workers"); }
-    if workers > services * SHARED_MAX_CLIENTS {
-        panic!("на один inference-сервис допускается не более {SHARED_MAX_CLIENTS} worker slots");
-    }
 
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
+
+    let (header, weights) = read_model(&mut File::open(&model_path).expect("cannot open model"))
         .expect("invalid model");
     let backend = best_cpu_backend();
+    let python_device = std::env::var("AZ_TORCH_DEVICE").ok();
+    let backend_batch = if python_device.is_some() {
+        std::env::var("AZ_TORCH_BATCH").unwrap_or_else(|_| "128".into()).parse::<usize>().expect("invalid AZ_TORCH_BATCH")
+    } else { NN_CPU_BATCH };
+    let slot_limit = if python_device.is_some() { russian_draughts_engine::python_inference::GPU_MAX_CLIENTS } else { SHARED_MAX_CLIENTS };
+    assert!(workers <= services * slot_limit, "too many clients per inference service");
+    if python_device.is_some() { assert_eq!(services, 1, "Torch uses one inference service"); }
+    let inference = if let Some(ref device) = python_device {
+        format!("torch_{device}_batch{backend_batch}_coalesce{coalesce_micros}_crc{:08x}", header.weights_crc32)
+    } else { "shared_cpu".to_string() };
     let mut hubs = Vec::with_capacity(services);
     for _ in 0..services {
-        hubs.push(SharedInferenceHub::spawn(
-            weights.clone(),
-            header,
-            backend,
-            SharedInferenceConfig { coalesce_micros },
-        ).expect("cannot start shared inference service"));
+        let hub = if let Some(ref device) = python_device {
+            let python = std::env::var("AZ_PYTHON").unwrap_or_else(|_| "python3".into());
+            let script = std::env::var("AZ_TORCH_SCRIPT").unwrap_or_else(|_| "python/inference_worker.py".into());
+            SharedInferenceHub::spawn_python(&python, std::path::Path::new(&script),
+                std::path::Path::new(&model_path), header, device, workers, backend_batch,
+                SharedInferenceConfig { coalesce_micros })
+        } else {
+            SharedInferenceHub::spawn(weights.clone(), header, backend, SharedInferenceConfig { coalesce_micros })
+        }.expect("cannot start shared inference service");
+        hubs.push(hub);
     }
+    // CPU services own their copies and Torch has already loaded the file.
+    drop(weights);
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
-    create_dir_all(&run_dir).expect("cannot create replay run directory");
-    let first_game_id = next_run_game_id(&run_dir);
     let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
-    for offset in 0..games as u64 {
-        worker_games[offset as usize % workers].push(first_game_id + offset);
+    if let Some(raw) = std::env::var_os("AZ_GAME_IDS") {
+        let ids = parse_selected_ids(raw.to_str().expect("invalid ID encoding"), games)
+            .expect("bad diagnostic game list");
+        create_dir_all(&replay_root).expect("cannot create diagnostic root");
+        std::fs::create_dir(&run_dir).expect("diagnostic run requires a new run ID");
+        for (offset, id) in ids.into_iter().enumerate() {
+            worker_games[offset % workers].push(id);
+        }
+    } else {
+        create_dir_all(&run_dir).expect("cannot create replay run directory");
+        let first_game_id = next_run_game_id(&run_dir);
+        for offset in 0..games as u64 {
+            worker_games[offset as usize % workers].push(first_game_id + offset);
+        }
     }
 
     let started = Instant::now();
@@ -406,10 +459,11 @@ fn main() {
         let client = hubs[service_index].client(client_slot).expect("invalid inference client slot");
         let replay = replay_root.clone();
         let run = run_id.clone();
+        let inference = inference.clone();
         handles.push(thread::Builder::new()
             .name(format!("rdz-selfplay-{worker}"))
             .spawn(move || run_worker(
-                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32,
+                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32, inference,
             ))
             .expect("cannot spawn self-play worker"));
     }
@@ -423,6 +477,9 @@ fn main() {
         total.black_wins += s.black_wins;
         total.draws += s.draws;
         total.truncated += s.truncated;
+        total.proved += s.proved;
+        total.proof_nodes += s.proof_nodes;
+        total.leaf_cutoffs += s.leaf_cutoffs;
         total.adjudication += s.adjudication;
         total.errors += s.errors;
         total.samples += s.samples;
@@ -441,7 +498,7 @@ fn main() {
     let mut client_calls = 0u64;
     let mut client_wait_nanos = 0u64;
     let mut compute_nanos = 0u64;
-    let mut batch_histogram = [0u64; NN_CPU_BATCH + 1];
+    let mut batch_histogram = [0u64; russian_draughts_engine::python_inference::GPU_MAX_BATCH + 1];
     for hub in &hubs {
         let s = hub.stats();
         backend_batches += s.backend_batches;
@@ -450,13 +507,13 @@ fn main() {
         client_wait_nanos = client_wait_nanos.saturating_add(s.client_wait_nanos);
         compute_nanos = compute_nanos.saturating_add(s.compute_nanos);
         let mut n = 1usize;
-        while n <= NN_CPU_BATCH {
+        while n <= backend_batch {
             batch_histogram[n] += s.batch_histogram[n];
             n += 1;
         }
     }
     let avg_batch = if backend_batches == 0 { 0.0 } else { evaluations as f64 / backend_batches as f64 };
-    let batch_fill = if NN_CPU_BATCH == 0 { 0.0 } else { avg_batch * 100.0 / NN_CPU_BATCH as f64 };
+    let batch_fill = avg_batch * 100.0 / backend_batch as f64;
     let elapsed = started.elapsed().as_secs_f64();
     let completion_rate = if games == 0 { 0.0 } else { total.completed_games as f64 * 100.0 / games as f64 };
     let published_rate = if games == 0 { 0.0 } else { total.published_shards as f64 * 100.0 / games as f64 };
@@ -475,7 +532,7 @@ fn main() {
     println!("  Запрошено игр                  : {games}");
     println!("  Потоков self-play              : {workers}");
     println!("  Сервисов NN                    : {services}");
-    println!("  Вычислительный модуль NN       : {}", backend.name());
+    println!("  Вычислительный модуль NN       : {}", hubs[0].backend_name());
     println!("  Симуляций MCTS на ход          : {simulations}");
     println!("  Максимум ходов в партии        : {max_plies}");
     println!("  Окно объединения NN-запросов   : {coalesce_micros} мкс");
@@ -489,6 +546,8 @@ fn main() {
     println!("  Опубликовано файлов .rdz       : {} ({published_rate:.1}%)", total.published_shards);
     println!("  Остановлено по лимиту          : {}", total.truncated);
     println!("  Требуют внешнего решения исхода: {}", total.adjudication);
+    println!("  Доказано исходов / узлов поиска: {} / {}", total.proved, total.proof_nodes);
+    println!("  Оценок спорных ветвей сетью    : {}", total.leaf_cutoffs);
     println!("  Ошибки                         : {}", total.errors);
 
     println!();
@@ -513,7 +572,7 @@ fn main() {
     println!("  Клиентских вызовов             : {client_calls}");
     println!("  Вычислено NN-позиций           : {evaluations}");
     println!("  Пакетных вычислений NN         : {backend_batches}");
-    println!("  Средний пакет NN               : {avg_batch:.2} из {NN_CPU_BATCH} ({batch_fill:.1}% заполнения)");
+    println!("  Средний пакет NN               : {avg_batch:.2} из {backend_batch} ({batch_fill:.1}% заполнения)");
     if client_calls > 0 {
         println!("  Среднее ожидание запроса       : {:.3} мс", client_wait_nanos as f64 / client_calls as f64 / 1_000_000.0);
     }
@@ -522,7 +581,7 @@ fn main() {
     }
     print!("  Размер пакета -> количество    :");
     let mut n = 1usize;
-    while n <= NN_CPU_BATCH {
+    while n <= backend_batch {
         if batch_histogram[n] != 0 { print!(" {n}:{}", batch_histogram[n]); }
         n += 1;
     }
@@ -556,6 +615,11 @@ fn main() {
     if cache_total != 0 {
         println!("  Кэш NN повторно использовал {:.1}% уже известных оценок в тех играх, для которых доступна статистика поиска.", cache_hit_rate);
     }
-    println!("  Средняя загрузка SIMD-пакета: {batch_fill:.1}%.");
+    println!("  Средняя загрузка пакета NN: {batch_fill:.1}%.");
 
+    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{},\"proved\":{},\"proof_nodes\":{}}}",
+        total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs, total.proved, total.proof_nodes);
+    if total.errors > 0 || total.published_shards == 0 {
+        std::process::exit(1);
+    }
 }

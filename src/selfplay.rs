@@ -333,8 +333,7 @@ impl SelfPlayRng {
 
     #[inline(always)]
     fn unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        (bits as f64 + 0.5) * (1.0 / 9007199254740992.0)
+        crate::mcts::open_unit(self.next_u64())
     }
 }
 
@@ -350,30 +349,16 @@ fn decision_from_edge(edge: crate::mcts::MctsEdge) -> SearchDecision {
 
 fn sample_root_action(
     engine: &MctsEngine<'_>,
-    root: u32,
+    search: &crate::mcts::SearchResult,
     temperature: f32,
     rng: &mut SelfPlayRng,
 ) -> Result<SearchDecision, SelfPlayError> {
-    let node = *engine.node(root);
-    if node.edge_count == 0 {
-        return Err(SelfPlayError::Search(SearchError::NoRootAction));
-    }
-
+    // Use the arena tie-break (visits, clean prior, move order).
     if temperature <= 1.0e-6 {
-        let mut best = *engine.root_edge(root, 0).expect("expanded root must have edge 0");
-        let mut i = 1usize;
-        while i < node.edge_count as usize {
-            let edge = *engine.root_edge(root, i).expect("root edge index must be valid");
-            if edge.visits > best.visits
-                || (edge.visits == best.visits && edge.mv.order_key() > best.mv.order_key())
-            {
-                best = edge;
-            }
-            i += 1;
-        }
-        return Ok(decision_from_edge(best));
+        return Ok(search.decision);
     }
-
+    let root = search.root;
+    let node = *engine.node(root);
     let mut max_visits = 0u32;
     let mut i = 0usize;
     while i < node.edge_count as usize {
@@ -381,18 +366,7 @@ fn sample_root_action(
         i += 1;
     }
     if max_visits == 0 {
-        // A one-simulation search only expands the root and therefore has no
-        // edge visits. Fall back to the highest model prior deterministically.
-        let mut best = *engine.root_edge(root, 0).expect("expanded root must have edge 0");
-        i = 1;
-        while i < node.edge_count as usize {
-            let edge = *engine.root_edge(root, i).expect("root edge index must be valid");
-            if edge.prior > best.prior {
-                best = edge;
-            }
-            i += 1;
-        }
-        return Ok(decision_from_edge(best));
+        return Err(SelfPlayBufferError::ZeroVisitPolicy.into());
     }
 
     // Scale by max_visits before exponentiation. This is algebraically
@@ -583,7 +557,7 @@ pub fn run_self_play<E: Evaluator, A: Adjudicator>(
             } else {
                 0.0
             };
-            match sample_root_action(engine, search.root, temperature, &mut rng)? {
+            match sample_root_action(engine, &search, temperature, &mut rng)? {
                 SearchDecision::Move(mv) => {
                     buffer.set_selected(sample_index, mv);
                     game.play(mv);
@@ -729,7 +703,7 @@ pub fn run_self_play_batched<B: BatchEvaluator, A: Adjudicator>(
             } else {
                 0.0
             };
-            match sample_root_action(engine, search.root, temperature, &mut rng)? {
+            match sample_root_action(engine, &search, temperature, &mut rng)? {
                 SearchDecision::Move(mv) => {
                     buffer.set_selected(sample_index, mv);
                     game.play(mv);
