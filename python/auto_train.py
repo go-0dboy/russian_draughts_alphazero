@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from arena_control import assess, check_space, prune
 import torch
 from model import RussianDraughtsNet
 from model_io import load_rdnn
@@ -57,9 +58,40 @@ def execute(cmd, log, env):
     return last
 
 
+def tournament(args, home, state, env):
+    v, champion = state["latest"], state["champion"]
+    folder = home / f"v{v:06}"
+    candidate = folder / "model.rdnn"
+    opponent = (args.data / "models/candidate_v2.rdnn" if champion == 2 and not args.bootstrap
+                else home / f"v{champion:06}/model.rdnn")
+    if verify(candidate, folder / "train.best.pt", v) != state["sha256"]:
+        raise ValueError("candidate changed")
+    digest = verify(opponent, None, champion)
+    if digest != state["champion_sha256"]:
+        raise ValueError("champion changed")
+    seed = 20261220 + v
+    pairs = state["pending_pairs"]
+    cmd = [args.arena, candidate, opponent, args.sims, pairs, 4, seed, args.workers]
+    result = json.loads(execute(cmd, folder / "arena.log", env))
+    analysis = assess(result, pairs)
+    report = dict(candidate=v, opponent=champion, seed=seed, simulations=args.sims,
+                  result=result, **analysis)
+    write_json(folder / "arena.json", report)
+    if analysis["promote"]:
+        state.update(champion=v, champion_sha256=state["sha256"])
+    del state["pending_pairs"]
+    write_json(folder / "generation.json", state)
+    write_json(home / "state.json", state)
+    elo = analysis["elo"]
+    label = f"{elo:+.1f}" if elo is not None else "нет конечной оценки"
+    print(f"Арена v{v} против v{champion}. Счёт {result['score']:.1%}, "
+          f"интервал 95% [{analysis['low']:.1%}, {analysis['high']:.1%}], "
+          f"ΔElo {label}. Чемпион v{state['champion']}", flush=True)
+
+
 def cycle(args, home, env):
     data = args.data
-    config = {k: v for k, v in vars(args).items() if k not in ("until", "data")}
+    config = {k: v for k, v in vars(args).items() if k not in ("until", "data", "arena", "every", "pairs", "reserve", "prune")}
     state_file = home / "state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
@@ -77,7 +109,16 @@ def cycle(args, home, env):
                      sha256=digest, replay=initial)
         write_json(state_file, state)
 
-    while state["latest"] < args.until:
+    if state["champion"] and "champion_sha256" not in state:
+        state["champion_sha256"] = verify(data / "models/candidate_v2.rdnn", None, 2)
+    while state.get("pending_pairs") or state["latest"] < args.until:
+        if state.get("pending_pairs"):
+            check_space(home, args.reserve)
+            tournament(args, home, state, env)
+            continue
+        if args.prune:
+            prune(home, state["replay"], state["latest"])
+        check_space(home, args.reserve)
         v = state["latest"]
         if v == 1:
             model, checkpoint = ROOT / "models/bootstrap_a2_v1.rdnn", None
@@ -96,6 +137,7 @@ def cycle(args, home, env):
             count = min(args.chunk, args.games-offset)
             part = folder / f"part{offset:08}"
             if not part.exists():
+                check_space(home, args.reserve)
                 tmp = Path(tempfile.mkdtemp(dir=folder, prefix=".pending-"))
                 seed = int.from_bytes(hashlib.sha256(f"az23/{v}/{offset}".encode()).digest()[:8], "little")
                 print(f"Самоигра v{v}, партии {offset+1}–{offset+count}", flush=True)
@@ -131,9 +173,15 @@ def cycle(args, home, env):
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
         cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
+        check_space(home, args.reserve)
         execute(cmd, log, env)
         digest = verify(out, best, v+1)
         state.update(latest=v+1, sha256=digest, replay=replay)
+        if state["champion"] is None:
+            state.update(champion=v+1, champion_sha256=digest)
+        elif args.every and (v+1-2) % args.every == 0:
+            state["pending_pairs"] = args.pairs
+        print(f"Поколение {v+1}, окно до {min(size,args.window)} партий, чемпион v{state['champion']}")
         write_json(folder / "generation.json", state)
         write_json(state_file, state)
         print(f"Готова v{v+1}, SHA256 {digest}", flush=True)
@@ -150,7 +198,14 @@ def main():
         p.add_argument("--"+name, type=int, default=default)
     p.add_argument("--validation", type=float, default=0.1)
     p.add_argument("--minimum", type=float, default=0.9)
+    p.add_argument("--arena", default="nn_match")
+    p.add_argument("--every", type=int, default=5)
+    p.add_argument("--pairs", type=int, default=100)
+    p.add_argument("--reserve", type=int, default=5)
+    p.add_argument("--prune", action="store_true")
     args = p.parse_args()
+    if args.every < 0 or args.pairs < 1 or args.reserve < 0:
+        p.error("invalid arena or disk settings")
     if (min(args.games, args.chunk, args.workers, args.epochs, args.window, args.until) < 1
             or args.sims < 2 or args.workers > 32 or not 0 < args.minimum <= 1
             or not 0 <= args.validation < 1):
