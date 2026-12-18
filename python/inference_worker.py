@@ -105,7 +105,7 @@ def main():
     softmax = os.environ.get("AZ_TORCH_SOFTMAX", "segmented")
     if softmax not in NORMALIZERS:
         raise ValueError("AZ_TORCH_SOFTMAX must be scalar or segmented")
-    ipc = os.environ.get("AZ_TORCH_IPC", "dense")
+    ipc = os.environ.get("AZ_TORCH_IPC", "compact")
     if ipc not in ("dense", "compact"):
         raise ValueError("AZ_TORCH_IPC must be dense or compact")
     every = int(os.environ.get("AZ_TORCH_PROFILE_EVERY", "0"))

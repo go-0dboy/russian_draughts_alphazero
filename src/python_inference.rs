@@ -14,7 +14,7 @@ use crate::{encode_state, BatchEvaluationRequest, BatchEvaluator, CacheEpoch,
 pub const GPU_MAX_BATCH: usize = 256;
 pub const GPU_MAX_CLIENTS: usize = 32;
 
-// Keep dense as a matched control until the P100 experiment is accepted.
+// Compact is the accepted production path; dense remains a diagnostic control.
 #[derive(Clone, Copy)]
 enum Ipc {
     Dense,
@@ -24,7 +24,7 @@ enum Ipc {
 impl Ipc {
     fn from_env() -> Result<Self, ModelError> {
         match std::env::var("AZ_TORCH_IPC") {
-            Err(std::env::VarError::NotPresent) => Ok(Self::Dense),
+            Err(std::env::VarError::NotPresent) => Ok(Self::Compact),
             Ok(value) if value == "dense" => Ok(Self::Dense),
             Ok(value) if value == "compact" => Ok(Self::Compact),
             _ => Err(ModelError::ArchitectureMismatch),

@@ -32,7 +32,7 @@ jobs:
           AZ_TORCH_CODEC=scalar AZ_TORCH_SOFTMAX=scalar cargo run --release --example nn_python_smoke
           AZ_TORCH_CODEC=vector AZ_TORCH_SOFTMAX=scalar AZ_TORCH_PROFILE_EVERY=1 cargo run --release --example nn_python_smoke
           cargo run --release --example nn_python_smoke
-          AZ_TORCH_IPC=compact cargo run --release --example nn_python_smoke
+          AZ_TORCH_IPC=dense cargo run --release --example nn_python_smoke
           cargo run --example nn_ipc_fixture > /tmp/nn-ipc.bin
           python python/test_ipc_state_codec.py --fixture /tmp/nn-ipc.bin
           cargo build --release --example nn_selfplay_shared --example rdz_validate
