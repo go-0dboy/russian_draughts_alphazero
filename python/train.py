@@ -18,8 +18,8 @@ from training_budget import plan
 
 from dataset_format import TrainingShard
 from torch_dataset import MixedReplayDataset, collate_training
-from model import RussianDraughtsNet, initialize_bootstrap
-from model_io import MODEL_FAMILY, export_rdnn, load_rdnn
+from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
+from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
 
 CHECKPOINT_FORMAT = 2
@@ -345,6 +345,7 @@ def main():
     ap.add_argument("--num-workers", type=int, default=0)
     ap.add_argument("--max-open-shards", type=int, default=32, help="mmap/FD LRU size per Dataset process")
     ap.add_argument("--best-checkpoint", help="best validation checkpoint; default: <checkpoint>.best.pt")
+    ap.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
     args = ap.parse_args()
 
     checkpoint_path = Path(args.checkpoint)
@@ -376,7 +377,15 @@ def main():
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
-    model = RussianDraughtsNet().to(args.device)
+    source_path = args.resume or args.continue_checkpoint
+    if source_path:
+        obj = torch.load(source_path, map_location=args.device, weights_only=False)
+        model = from_parameters(obj["model"])
+    elif args.init_rdnn:
+        model = network_for_file(args.init_rdnn)
+    else:
+        model = RussianDraughtsNet()
+    model.to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start_epoch = 0
     parent_family = MODEL_FAMILY
@@ -388,8 +397,6 @@ def main():
     parent_run_id = None
 
     if args.resume or args.continue_checkpoint:
-        source_path = args.resume or args.continue_checkpoint
-        obj = torch.load(source_path, map_location=args.device, weights_only=False)
         if not isinstance(obj, dict) or "model" not in obj:
             raise SystemExit("checkpoint missing model state")
         model.load_state_dict(obj["model"])
@@ -434,6 +441,15 @@ def main():
         initialize_bootstrap(model, args.seed)
         print("init network      : deterministic bootstrap initialization")
 
+    architecture = f"{len(model.blocks)}x{model.channels}"
+    if args.architecture not in ("auto", architecture):
+        if args.resume:
+            raise ValueError("cannot resize during resume")
+        model = grow_network(model, *map(int, args.architecture.split("x")))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        print(f"expanded {architecture} -> {args.architecture}, AdamW restarted")
+        architecture = args.architecture
+    print("architecture      :", architecture)
     if parent_family != MODEL_FAMILY:
         raise SystemExit(f"unsupported parent model family {parent_family:#x}")
     if args.model_version <= parent_version:
@@ -567,6 +583,7 @@ def main():
                 best_model=best_model_state,
                 split_seed=args.split_seed,
             )
+            common["architecture"] = architecture
             common["training_budget"] = budget
             latest_obj = dict(common)
             latest_obj["checkpoint_kind"] = "latest"

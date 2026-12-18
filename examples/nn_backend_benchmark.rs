@@ -3,8 +3,8 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use russian_draughts_engine::{
-    best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchEvaluator,
-    CpuBackendKind, CpuNetwork, EvaluationState, Game, Move, Wdl, NN_CPU_BATCH, NN_WEIGHT_COUNT,
+    best_cpu_backend, generate_moves, read_model, BatchEvaluationRequest, BatchEvaluator,
+    CpuBackendKind, CpuNetwork, EvaluationState, Game, Move, Wdl, NN_CPU_BATCH,
     DEFAULT_MOVE_BUFFER_CAPACITY,
 };
 
@@ -83,8 +83,7 @@ fn bench(
 fn main() {
     let model_path = std::env::args().nth(1).unwrap_or_else(|| "models/bootstrap_a2_v1.rdnn".into());
     let rounds: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(30);
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
+    let (header, weights) = read_model(&mut File::open(&model_path).expect("cannot open model"))
         .expect("invalid model");
     let selected = best_cpu_backend();
     let mut scalar = CpuNetwork::new_with_backend(&weights, header, CpuBackendKind::Scalar).unwrap();
@@ -99,7 +98,7 @@ fn main() {
     println!("Выбранный вычислитель            : {} (AVX2 при batch=1 использует scalar)", selected.name());
     println!("SIMD-позиций в полном пакете     : {NN_CPU_BATCH}");
     println!("Пропущено тождественных residual-блоков: {}/{}",
-        fast.identity_residual_block_count(), russian_draughts_engine::NN_RESIDUAL_BLOCKS);
+        fast.identity_residual_block_count(), header.architecture.blocks());
     println!("Сжатие парных выходных каналов   : доступно={} включено={}",
         fast.paired_output_compression_available(), fast.paired_output_compression_enabled());
     compare(&mut scalar, &mut fast, &requests, &moves);

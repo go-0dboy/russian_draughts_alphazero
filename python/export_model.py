@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 import torch
 
-from model import RussianDraughtsNet, initialize_bootstrap
+from model import RussianDraughtsNet, initialize_bootstrap, from_parameters
 from model_io import export_rdnn
 
 
@@ -19,7 +19,9 @@ def main():
     model = RussianDraughtsNet()
     if args.checkpoint:
         obj = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-        model.load_state_dict(obj["model"] if isinstance(obj, dict) and "model" in obj else obj)
+        state = obj["model"] if isinstance(obj, dict) and "model" in obj else obj
+        model = from_parameters(state)
+        model.load_state_dict(state)
     else:
         initialize_bootstrap(model, args.seed)
     meta = export_rdnn(model, Path(args.output), args.model_version)

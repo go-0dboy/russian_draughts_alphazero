@@ -3,10 +3,10 @@ use std::io::{self, BufRead};
 use russian_draughts_engine::{generate_moves, GameStatus, GameResult, Side, SearchDecision, endgame::RoadArbiter};
 
 use russian_draughts_engine::{
-    load_model, BatchEvaluationRequest, BatchSearchWorkspace, CpuNetwork, EvalBucket, Game,
+    read_model, BatchEvaluationRequest, BatchSearchWorkspace, CpuNetwork, EvalBucket, Game,
     MctsConfig, MctsEdge, MctsEngine, MctsNode, MctsScratch, Move,
     PendingEvaluation, TtBucket, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE,
-    MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
+    MAX_SEARCH_DEPTH,
 };
 
 const BATCH: usize = 8;
@@ -18,8 +18,7 @@ fn main() {
     let simulations: u32 = std::env::args().nth(2).unwrap().parse().unwrap();
 
     let mut model_file = File::open(&model_path).expect("cannot open model");
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let model = load_model(&mut model_file, &mut weights).expect("invalid model");
+    let (model, weights) = read_model(&mut model_file).expect("invalid model");
     let mut evaluator = CpuNetwork::new(&weights, model).expect("cannot construct CPU network");
 
     let mut nodes = [MctsNode::EMPTY; 4096];

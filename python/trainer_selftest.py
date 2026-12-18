@@ -261,11 +261,20 @@ if engine.is_file():
         shutil.copyfile(b.with_name("train.best.pt"), root/"checkpoints/gen002.best.pt")
         shutil.copytree(b.parent/"part00000000", root/"replay/run_gen001")
         cmd.remove("--bootstrap")
+        cmd[3:3] = ["--grow-at", "3=10x128", "--grow-at", "5=15x128"]
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto31/state.json").read_text())
+        production = json.loads((root/"auto33/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
+        assert production["performance"]["architecture"] == "10x128"
         assert production["champion_sha256"] == interrupted["champion_sha256"]
+        wide = root / "auto33/v000003/model.rdnn"
+        match(wide, b, True)
+        short = subprocess.run([engine, wide, root/"wide", "2", "4", "2", "123", "wide", "1", "1", "0"],
+                       cwd=repo, env=dict(env, AZ_TORCH_DEVICE="cpu"), capture_output=True, text=True, timeout=120)
+        assert short.returncode == 1, (short.stdout, short.stderr)
+        summary = json.loads(short.stdout.splitlines()[-1])
+        assert summary["errors"] == 0 and summary["truncated"] == 2
         print("production v2 import and v3 handoff OK")
         output = subprocess.check_output([
             sys.executable, str(repo/"python/architecture_bench.py"), str(root/"replay/run_gen001"),
@@ -300,5 +309,6 @@ if engine.is_file():
 from test_progress import test_progress
 test_progress()
 
-from test_architecture import test_architecture
+from test_architecture import test_architecture, test_growth
 test_architecture()
+test_growth()

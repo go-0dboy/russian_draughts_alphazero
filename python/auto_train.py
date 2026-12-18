@@ -17,7 +17,7 @@ import tempfile
 from arena_control import assess, check_space, prune
 import torch
 from model import RussianDraughtsNet
-from model_io import load_rdnn
+from model_io import load_rdnn, network_for_file
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,7 +32,7 @@ def write_json(path, obj):
 
 
 def verify(model, checkpoint, version):
-    net = RussianDraughtsNet()
+    net = network_for_file(model)
     meta = load_rdnn(net, model)
     if meta.model_version != version:
         raise ValueError("wrong RDNN version")
@@ -42,7 +42,7 @@ def verify(model, checkpoint, version):
                 or not obj["optimizer"]["state"] or obj["checkpoint_kind"] != "best"
                 or obj["epoch"] != obj["best_epoch"]):
             raise ValueError("wrong checkpoint or optimizer")
-        other = RussianDraughtsNet()
+        other = RussianDraughtsNet(blocks=len(net.blocks), channels=net.channels)
         other.load_state_dict(obj["model"])
         if any(not torch.equal(a, b) for a, b in zip(net.parameters(), other.parameters())):
             raise ValueError("RDNN and checkpoint weights differ")
@@ -114,7 +114,7 @@ def cycle(args, home, env):
     state_file = home / "state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
-        if state.get("schema") != 31:
+        if state.get("schema") != 33:
             raise ValueError("unsupported run state; use a fresh data directory")
         if state["config"] != config:
             raise ValueError("settings changed; restore original options")
@@ -126,7 +126,7 @@ def cycle(args, home, env):
         initial = [] if args.bootstrap else ["replay/run_gen001"]
         if initial and not any((data / initial[0]).rglob("*.rdz")):
             raise ValueError("missing gen001 replay")
-        state = dict(schema=31, config=config, latest=start, champion=None if args.bootstrap else 2,
+        state = dict(schema=33, config=config, latest=start, champion=None if args.bootstrap else 2,
                      sha256=digest, replay=initial)
         state["champion_sha256"] = digest if not args.bootstrap else None
         write_json(state_file, state)
@@ -208,6 +208,11 @@ def cycle(args, home, env):
                "--replay-ratio", args.replay_ratio, "--batch-size", 256, "--seed", 20261219+v, "--val-fraction", args.validation,
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
+        target = args.architecture
+        for generation, scheduled_arch in args.grow_at:
+            if generation <= v+1:
+                target = scheduled_arch
+        cmd += ["--architecture", target]
         cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
         check_space(home, args.reserve)
         started = time.monotonic()
@@ -218,7 +223,7 @@ def cycle(args, home, env):
         budget = info["training_budget"]
         state.update(parent_sha256=state["sha256"], evaluated=False, performance=dict(
             device=torch.cuda.get_device_name() if args.device == "cuda" else "cpu",
-            published=published, attempts=args.games, selfplay_seconds=seconds,
+            architecture=info["architecture"], published=published, attempts=args.games, selfplay_seconds=seconds,
             games_hour=published*3600/seconds, training_seconds=training,
             samples_sec=budget["samples"]/training, loss=info["best_metric"],
             loss_kind="val" if info["val_manifest"] else "train"))
@@ -240,6 +245,8 @@ def cycle(args, home, env):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("data", type=Path)
+    p.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
+    p.add_argument("--grow-at", action="append", default=[], metavar="VERSION=SIZE")
     p.add_argument("--until", type=int, required=True, help="absolute target version")
     p.add_argument("--bootstrap", action="store_true", help="isolated test starting at v1")
     p.add_argument("--engine", default="nn_selfplay_shared")
@@ -256,6 +263,18 @@ def main():
     p.add_argument("--reserve", type=int, default=5)
     p.add_argument("--prune", action="store_true")
     args = p.parse_args()
+    schedule = []
+    previous = 1 if args.bootstrap else 2
+    sizes = ["auto", "6x64", "10x128", "15x128"]
+    current = args.architecture
+    for item in args.grow_at:
+        version, _, size = item.partition("=")
+        if (not version.isdecimal() or int(version) <= previous or size not in sizes[2:]
+                or sizes.index(size) <= sizes.index(current)):
+            p.error("expected increasing --grow-at VERSION=10x128 or VERSION=15x128")
+        previous, current = int(version), size
+        schedule.append([previous, current])
+    args.grow_at = schedule
     if not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0:
         p.error("invalid replay ratio")
     if not 0 <= args.temperature_plies <= 256:
@@ -271,7 +290,7 @@ def main():
             or not 0 <= args.validation < 1):
         p.error("invalid loop configuration")
     args.data = args.data.resolve()
-    home = args.data / ("auto-test" if args.bootstrap else "auto31")
+    home = args.data / ("auto-test" if args.bootstrap else "auto33")
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, AZ_TORCH_DEVICE=args.device, AZ_TORCH_BATCH="256")
     env["AZ_TEMPERATURE_PLIES"] = str(args.temperature_plies)

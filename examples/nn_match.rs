@@ -4,11 +4,11 @@ use std::thread;
 use std::time::Instant;
 
 use russian_draughts_engine::{
-    best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchSearchWorkspace,
+    best_cpu_backend, generate_moves, read_model, BatchEvaluationRequest, BatchSearchWorkspace,
     CpuNetwork, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode, MctsScratch,
     BatchEvaluator, SharedInferenceHub, SharedInferenceConfig, ModelHeader, Move, endgame::RoadArbiter, PendingEvaluation, SearchDecision, SearchError,
     SearchOutcome, Side, TtBucket, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE,
-    MAX_GAME_PLIES, MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
+    MAX_GAME_PLIES, MAX_SEARCH_DEPTH,
 };
 
 const BATCH: usize = 8;
@@ -298,17 +298,9 @@ fn main() {
         .max(1);
     let pair_workers = requested_pair_workers.min(game_pairs.max(1) as usize);
 
-    let mut aw = vec![0.0f32; NN_WEIGHT_COUNT];
-    let mut bw = vec![0.0f32; NN_WEIGHT_COUNT];
-    let ah = load_model(
-        &mut File::open(&a_path).expect("cannot open model A"),
-        &mut aw,
-    )
+    let (ah, aw) = read_model(&mut File::open(&a_path).expect("cannot open model A"))
     .expect("invalid model A");
-    let bh = load_model(
-        &mut File::open(&b_path).expect("cannot open model B"),
-        &mut bw,
-    )
+    let (bh, bw) = read_model(&mut File::open(&b_path).expect("cannot open model B"))
     .expect("invalid model B");
 
     let started = Instant::now();

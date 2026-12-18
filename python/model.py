@@ -100,3 +100,40 @@ def initialize_bootstrap(model: nn.Module, seed: int = 20260922) -> None:
                 fan_in, _ = nn.init._calculate_fan_in_and_fan_out(module.weight)
                 bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
                 nn.init.uniform_(module.bias, -bound, bound)
+
+
+def from_parameters(state):
+    blocks = sum(name.startswith("blocks.") and name.endswith(".conv1.weight") for name in state)
+    return RussianDraughtsNet(blocks=blocks, channels=state["stem.weight"].shape[0])
+
+
+@torch.no_grad()
+def grow_network(old, blocks, channels):
+    """Preserve old channels exactly and initialize extra features asymmetrically."""
+    c = old.channels
+    if blocks < len(old.blocks) or channels < c:
+        raise ValueError("cannot shrink an existing network")
+    if (blocks, channels) == (len(old.blocks), c):
+        return old
+    new = RussianDraughtsNet(blocks=blocks, channels=channels).to(old.stem.weight)
+    new.stem.weight[:c].copy_(old.stem.weight)
+    new.stem.bias[:c].copy_(old.stem.bias)
+    for src, dst in zip(old.blocks, new.blocks):
+        for a, b in ((src.conv1, dst.conv1), (src.conv2, dst.conv2)):
+            b.weight[:c, :c].copy_(a.weight)
+            b.weight[:c, c:].zero_()
+            b.bias[:c].copy_(a.bias)
+    for extra in list(new.blocks)[len(old.blocks):]:
+        extra.conv2.weight.zero_()
+        extra.conv2.bias.zero_()
+    new.value_fc1.weight.zero_()
+    new.value_fc1.weight[:, :c].copy_(old.value_fc1.weight)
+    new.policy_fc1.weight.zero_()
+    for i in range(4):
+        new.policy_fc1.weight[:, i*channels:i*channels+c].copy_(
+            old.policy_fc1.weight[:, i*c:(i+1)*c])
+    new.policy_fc1.weight[:, 4*channels:].copy_(old.policy_fc1.weight[:, 4*c:])
+    for name in ("policy", "value"):
+        getattr(new, name+"_fc1").bias.copy_(getattr(old, name+"_fc1").bias)
+        getattr(new, name+"_fc2").load_state_dict(getattr(old, name+"_fc2").state_dict())
+    return new.train(old.training)

@@ -9,7 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mcts::{BatchEvaluationRequest, BatchEvaluator, CacheEpoch, EvaluationError, Wdl};
-use crate::nn::{CpuBackendKind, CpuNetwork, ModelError, ModelHeader, NN_CPU_BATCH, NN_WEIGHT_COUNT};
+use crate::nn::{CpuBackendKind, CpuNetwork, ModelError, ModelHeader, NN_CPU_BATCH};
 use crate::{Move, DEFAULT_MOVE_BUFFER_CAPACITY};
 use crate::python_inference::{PythonNetwork, GPU_MAX_BATCH, GPU_MAX_CLIENTS};
 use std::path::Path;
@@ -194,7 +194,7 @@ impl SharedInferenceHub {
         backend: CpuBackendKind,
         config: SharedInferenceConfig,
     ) -> Result<Self, ModelError> {
-        if weights.len() < NN_WEIGHT_COUNT {
+        if weights.len() < header.architecture.weights() {
             return Err(ModelError::CapacityExceeded);
         }
         if !backend.is_available() {

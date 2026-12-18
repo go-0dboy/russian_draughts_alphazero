@@ -114,7 +114,7 @@ fn encoded_initial_state_has_expected_piece_and_board_planes() {
 #[test]
 fn zero_weight_network_returns_uniform_wdl_and_legal_move_policy() {
     let weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = ModelHeader { model_family: 1, model_version: 1, weights_crc32: 0 };
+    let header = ModelHeader { architecture: russian_draughts_engine::Architecture::Small, model_family: 1, model_version: 1, weights_crc32: 0 };
     let mut net = CpuNetwork::new(&weights, header).unwrap();
     let game = Game::initial();
     let state = EvaluationState::from_game(&game);
@@ -246,7 +246,7 @@ fn shared_inference_service_preserves_network_outputs_for_multiple_clients() {
     };
 
     let weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = ModelHeader { model_family: 7, model_version: 3, weights_crc32: 0 };
+    let header = ModelHeader { architecture: russian_draughts_engine::Architecture::Small, model_family: 7, model_version: 3, weights_crc32: 0 };
     let hub = SharedInferenceHub::spawn(
         weights,
         header,
@@ -307,7 +307,7 @@ fn shared_inference_client_returns_unavailable_after_hub_shutdown() {
     };
 
     let weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = ModelHeader { model_family: 11, model_version: 1, weights_crc32: 0 };
+    let header = ModelHeader { architecture: russian_draughts_engine::Architecture::Small, model_family: 11, model_version: 1, weights_crc32: 0 };
     let hub = SharedInferenceHub::spawn(
         weights,
         header,

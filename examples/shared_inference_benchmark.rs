@@ -4,9 +4,9 @@ use std::thread;
 use std::time::Instant;
 
 use russian_draughts_engine::{
-    best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchEvaluator,
+    best_cpu_backend, generate_moves, read_model, BatchEvaluationRequest, BatchEvaluator,
     EvaluationState, Game, Move, SharedInferenceConfig, SharedInferenceHub, Wdl,
-    NN_WEIGHT_COUNT, DEFAULT_MOVE_BUFFER_CAPACITY,
+    DEFAULT_MOVE_BUFFER_CAPACITY,
 };
 
 fn main() {
@@ -18,8 +18,7 @@ fn main() {
         panic!("workers must be 1..={}", russian_draughts_engine::SHARED_MAX_CLIENTS);
     }
 
-    let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
-    let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
+    let (header, weights) = read_model(&mut File::open(&model_path).expect("cannot open model"))
         .expect("invalid model");
     let backend = best_cpu_backend();
     let hub = SharedInferenceHub::spawn(
