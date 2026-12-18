@@ -6,3 +6,6 @@
 !examples/*.rs
 !python/
 !python/*.py
+
+!models/
+!models/bootstrap_a2_v1.rdnn

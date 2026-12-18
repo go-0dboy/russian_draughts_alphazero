@@ -1,5 +1,7 @@
 """Sequential Linux self-play/training loop. Use only trusted local checkpoints."""
 import argparse
+import zlib
+from model_io import HEADER_SIZE
 import fcntl
 import hashlib
 import json
@@ -73,6 +75,9 @@ def tournament(args, home, state, env):
     pairs = state["pending_pairs"]
     cmd = [args.arena, candidate, opponent, args.sims, pairs, 4, seed, args.workers]
     result = json.loads(execute(cmd, folder / "arena.log", env))
+    for key, path in (("a_crc", candidate), ("b_crc", opponent)):
+        if result[key] != f"{zlib.crc32(path.read_bytes()[HEADER_SIZE:]):08x}":
+            raise ValueError("arena model mismatch")
     analysis = assess(result, pairs)
     report = dict(candidate=v, opponent=champion, seed=seed, simulations=args.sims,
                   result=result, **analysis)
@@ -95,6 +100,8 @@ def cycle(args, home, env):
     state_file = home / "state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
+        if state.get("schema") != 26:
+            raise ValueError("unsupported run state; use a fresh data directory")
         if state["config"] != config:
             raise ValueError("settings changed; restore original options")
     else:
@@ -105,12 +112,11 @@ def cycle(args, home, env):
         initial = [] if args.bootstrap else ["replay/run_gen001"]
         if initial and not any((data / initial[0]).rglob("*.rdz")):
             raise ValueError("missing gen001 replay")
-        state = dict(config=config, latest=start, champion=None if args.bootstrap else 2,
+        state = dict(schema=26, config=config, latest=start, champion=None if args.bootstrap else 2,
                      sha256=digest, replay=initial)
+        state["champion_sha256"] = digest if not args.bootstrap else None
         write_json(state_file, state)
 
-    if state["champion"] and "champion_sha256" not in state:
-        state["champion_sha256"] = verify(data / "models/candidate_v2.rdnn", None, 2)
     while state.get("pending_pairs") or state["latest"] < args.until:
         if state.get("pending_pairs"):
             check_space(home, args.reserve)
@@ -147,9 +153,13 @@ def cycle(args, home, env):
                         summary["published"] < count * args.minimum or
                         summary["published"] != len(list(tmp.rglob("*.rdz")))):
                     raise RuntimeError(f"bad self-play batch: {summary}")
+                summary.update(parent_sha256=state["sha256"], offset=offset)
                 write_json(tmp / "summary.json", summary)
                 tmp.rename(part)
             summary = json.loads((part / "summary.json").read_text())
+            if (summary.get("parent_sha256") != state["sha256"] or summary.get("offset") != offset
+                    or summary["games"] != count or summary["errors"] or summary["published"] < count*args.minimum):
+                raise ValueError("replay chunk does not match generation")
             if len(list(part.rglob("*.rdz"))) != summary["published"]:
                 raise ValueError("missing replay files")
             replay.append(str(part.relative_to(data)))
@@ -204,6 +214,8 @@ def main():
     p.add_argument("--reserve", type=int, default=5)
     p.add_argument("--prune", action="store_true")
     args = p.parse_args()
+    if args.epochs != 1:
+        p.error("auto training uses exactly one epoch per update")
     if args.every < 0 or args.pairs < 1 or args.reserve < 0:
         p.error("invalid arena or disk settings")
     if (min(args.games, args.chunk, args.workers, args.epochs, args.window, args.until) < 1
@@ -211,7 +223,7 @@ def main():
             or not 0 <= args.validation < 1):
         p.error("invalid loop configuration")
     args.data = args.data.resolve()
-    home = args.data / ("auto-test" if args.bootstrap else "auto")
+    home = args.data / ("auto-test" if args.bootstrap else "auto26")
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, AZ_TORCH_DEVICE=args.device, AZ_TORCH_BATCH="256")
     env.pop("AZ_GAME_IDS", None)

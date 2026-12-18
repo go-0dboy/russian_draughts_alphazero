@@ -6,6 +6,9 @@ import shutil
 def assess(result, requested):
     bins = result["pentanomial"]
     n = result["pairs"]
+    counts = [result[k] for k in ("pairs","requested_pairs","wins","draws","losses","aborted")]
+    if any(type(x) is not int or x < 0 for x in counts):
+        raise ValueError("invalid counts")
     if (len(bins) != 5 or any(type(x) is not int or x < 0 for x in bins)
             or sum(bins) != n or not 0 < n <= requested
             or result["requested_pairs"] != requested

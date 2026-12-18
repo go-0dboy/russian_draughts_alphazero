@@ -243,5 +243,20 @@ if engine.is_file():
         assert (root / "auto-test/v000003/arena.json").is_file()
         print("pending arena recovered, champion retained, learner advanced to v4")
 
+        # Exercise the actual production entry point with a real generated v2.
+        import shutil
+        (root/"models").mkdir()
+        (root/"checkpoints").mkdir()
+        shutil.copyfile(b, root/"models/candidate_v2.rdnn")
+        shutil.copyfile(b.with_name("train.best.pt"), root/"checkpoints/gen002.best.pt")
+        shutil.copytree(b.parent/"part00000000", root/"replay/run_gen001")
+        cmd.remove("--bootstrap")
+        cmd[-1] = "3"
+        subprocess.run(cmd, check=True, env=env, timeout=180)
+        production = json.loads((root/"auto26/state.json").read_text())
+        assert production["latest"] == 3 and production["champion"] == 2
+        assert production["champion_sha256"] == interrupted["champion_sha256"]
+        print("production v2 import and v3 handoff OK")
+
 from test_arena_control import test_control
 test_control()

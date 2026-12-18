@@ -233,22 +233,12 @@ fn run_pair_worker<E: BatchEvaluator>(
 
                 let result = match search {
                     Ok(r) if r.stop_reason.is_none() => r,
-                    Ok(_) => {
-                        outcome = ArenaOutcome::Aborted;
-                        break;
-                    }
+                    Ok(r) => panic!("pair {pair}: incomplete search {:?}", r.stop_reason),
                     Err(SearchError::AdjudicationRequired(_)) => {
                         outcome = ArenaOutcome::Aborted;
                         break;
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "воркер {worker_id:02}, пара {pair:03}: ошибка поиска: {:?}",
-                            e
-                        );
-                        outcome = ArenaOutcome::Aborted;
-                        break;
-                    }
+                    Err(e) => panic!("worker {worker_id}, pair {pair}: search error {e:?}"),
                 };
 
                 match result.decision {
