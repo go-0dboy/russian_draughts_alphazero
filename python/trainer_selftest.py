@@ -176,3 +176,29 @@ if validate_best_checkpoint(
 ):
     raise SystemExit("foreign best checkpoint lineage accepted")
 print("checkpoint lineage guard: OK")
+
+# CI builds the real Rust worker before running this test.
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+engine = Path(__file__).resolve().parents[1] / "target/release/examples/nn_selfplay_shared"
+if engine.is_file():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        cmd = [sys.executable, str(Path(__file__).with_name("auto_train.py")), temp,
+               "--bootstrap", "--engine", str(engine), "--device", "cpu",
+               "--workers", "2", "--sims", "8", "--games", "6", "--chunk", "6",
+               "--window", "10", "--validation", "0", "--minimum", "0.1", "--until", "3"]
+        env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        subprocess.run(cmd, check=True, env=env, timeout=300)
+        state = root / "auto-test/state.json"
+        saved = state.read_bytes()
+        assert json.loads(saved)["latest"] == 3
+        subprocess.run(cmd, check=True, env=env, timeout=60)
+        assert state.read_bytes() == saved
+        assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
+        print("automatic training v1 -> v2 -> v3 and restart OK")
