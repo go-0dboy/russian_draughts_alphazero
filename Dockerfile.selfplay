@@ -3,7 +3,7 @@ WORKDIR /src
 COPY Cargo.toml .
 COPY src/ src/
 COPY examples/ examples/
-RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke --example nn_match
+RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke --example nn_match --example rdz_validate
 FROM python:3.12-slim-bookworm
 RUN pip install --no-cache-dir numpy==2.2.6 && pip install --no-cache-dir torch==2.7.1 --index-url https://download.pytorch.org/whl/cu126
 WORKDIR /app
@@ -13,4 +13,5 @@ COPY python/ python/
 COPY --from=build /src/target/release/examples/nn_selfplay_shared /usr/local/bin/nn_selfplay_shared
 COPY --from=build /src/target/release/examples/nn_python_smoke /usr/local/bin/nn_python_smoke
 COPY --from=build /src/target/release/examples/nn_match /usr/local/bin/nn_match
+COPY --from=build /src/target/release/examples/rdz_validate /usr/local/bin/rdz_validate
 CMD ["nn_python_smoke"]

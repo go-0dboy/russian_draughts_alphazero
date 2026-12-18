@@ -7,7 +7,7 @@ def assess(result, requested):
     bins = result["pentanomial"]
     n = result["pairs"]
     counts = [result[k] for k in ("pairs","requested_pairs","wins","draws","losses","aborted")]
-    if any(type(x) is not int or x < 0 for x in counts):
+    if type(requested) is not int or requested <= 0 or any(type(x) is not int or x < 0 for x in counts):
         raise ValueError("invalid counts")
     if (len(bins) != 5 or any(type(x) is not int or x < 0 for x in bins)
             or sum(bins) != n or not 0 < n <= requested
@@ -15,6 +15,13 @@ def assess(result, requested):
             or not requested-n <= result["aborted"] <= 2*(requested-n)
             or result["wins"] + result["draws"] + result["losses"] != 2*n):
         raise ValueError("invalid paired arena report")
+    # Bins 0/1/3/4 uniquely determine LL, LD, WD, WW. Only bin 2
+    # can be either WL or DD. Equal points alone do not prove consistency.
+    wl = result["wins"] - 2*bins[4] - bins[3]
+    if (not 0 <= wl <= bins[2]
+            or result["losses"] != 2*bins[0] + bins[1] + wl
+            or result["draws"] != bins[1] + bins[3] + 2*(bins[2]-wl)):
+        raise ValueError("game outcomes cannot produce reported pentanomial")
     units = sum(i*x for i, x in enumerate(bins))
     if units != 2*result["wins"] + result["draws"]:
         raise ValueError("inconsistent game outcomes")

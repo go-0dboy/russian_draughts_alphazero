@@ -22,6 +22,9 @@ from torch_dataset import MixedReplayDataset, collate_training
 from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
 from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
+from checkpoint_guard import restore_adamw, validate_model_state
+from durable_io import atomic_write
+from replay_legal import validate_replay
 
 CHECKPOINT_FORMAT = 2
 SPLIT_SCHEMA = "trajectory-blake2-v3"
@@ -230,27 +233,7 @@ def cpu_state_dict(model):
 
 
 def atomic_torch_save(obj, path: str | Path):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    try:
-        torch.save(obj, temp)
-        with temp.open("rb") as f:
-            os.fsync(f.fileno())
-        os.replace(temp, path)
-        try:
-            dfd = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
-    finally:
-        try:
-            temp.unlink()
-        except FileNotFoundError:
-            pass
+    atomic_write(path, lambda temp: torch.save(obj, temp))
 
 
 def checkpoint_common(
@@ -358,6 +341,9 @@ def main():
         checkpoint_path.stem + ".best" + checkpoint_path.suffix
     )
 
+    if (not all(math.isfinite(x) for x in (args.lr, args.weight_decay, args.grad_clip))
+            or args.weight_decay < 0 or args.grad_clip <= 0):
+        raise SystemExit("invalid optimizer hyperparameters")
     if args.epochs <= 0 or args.batch_size <= 0 or args.lr <= 0 or args.model_version <= 0:
         raise SystemExit("epochs, batch-size, lr and model-version must be positive")
     if args.max_open_shards <= 0:
@@ -369,6 +355,7 @@ def main():
         raise SystemExit("use only one of --resume, --continue-checkpoint, --init-rdnn")
 
     replay_paths = expand_inputs(args.dataset)
+    validate_replay(replay_paths)
     info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
     prior = set(json.loads(args.prior_games.read_text())) if args.prior_games else set()
     train_info, val_info = split_shards(info, args.val_fraction, args.split_seed, prior)
@@ -407,8 +394,9 @@ def main():
         if not isinstance(obj, dict) or "model" not in obj:
             raise SystemExit("checkpoint missing model state")
         model.load_state_dict(obj["model"])
-        if "optimizer" in obj:
-            optimizer.load_state_dict(obj["optimizer"])
+        validate_model_state(model)
+        restore_adamw(optimizer, obj["optimizer"], lr=args.lr,
+                      weight_decay=args.weight_decay, resume=bool(args.resume))
         checkpoint_version = int(obj.get("model_version", 0))
         parent_family = int(obj.get("model_family", MODEL_FAMILY))
         if args.resume:
@@ -513,7 +501,7 @@ def main():
                     raise RuntimeError("non-finite training loss")
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
                 optimizer.step()
 
                 nv = int(states.shape[0])
@@ -557,6 +545,9 @@ def main():
             print(line)
 
             selection_metric = metrics["loss"] if metrics else train_loss
+            if not math.isfinite(selection_metric):
+                raise RuntimeError("non-finite checkpoint selection metric")
+            validate_model_state(model)
             improved = selection_metric < best_metric
             if improved:
                 best_metric = float(selection_metric)

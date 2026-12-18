@@ -17,6 +17,15 @@ def test_control():
         raise AssertionError("inconsistent score accepted")
     except ValueError:
         pass
+    impossible = dict(pentanomial=[0,50,0,50,0], pairs=100, requested_pairs=100,
+                      aborted=0,wins=100,losses=100,draws=0,score=.5)
+    try:
+        assess(impossible, 100)
+        raise AssertionError("impossible pentanomial accepted")
+    except ValueError:
+        pass
+    feasible = dict(impossible, wins=50, losses=50, draws=100)
+    assert not assess(feasible,100)["promote"]
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)/"auto"
         for v in range(3,7):

@@ -62,26 +62,23 @@ class TrainingShard:
     def __init__(self, path: str | Path, verify_crc: bool = True, verify_semantics: bool = True):
         self.path = Path(path)
         self._file = self.path.open("rb")
-        self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
-        if len(self._mmap) < HEADER_SIZE:
-            self.close()
-            raise ValueError("dataset too small")
-        self.header = self._parse_header(self._mmap[:HEADER_SIZE])
-        expected = HEADER_SIZE + self.header.sample_count * SAMPLE_SIZE + self.header.policy_count * POLICY_SIZE
-        if len(self._mmap) != expected:
-            self.close()
-            raise ValueError(f"dataset size mismatch: got {len(self._mmap)}, expected {expected}")
-        if verify_crc:
-            crc = zlib.crc32(self._mmap[HEADER_SIZE:]) & 0xFFFF_FFFF
-            if crc != self.header.payload_crc32:
-                self.close()
-                raise ValueError(f"CRC mismatch: {crc:08x} != {self.header.payload_crc32:08x}")
-        if verify_semantics:
-            try:
+        try:
+            self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+            if len(self._mmap) < HEADER_SIZE:
+                raise ValueError("dataset too small")
+            self.header = self._parse_header(self._mmap[:HEADER_SIZE])
+            expected = HEADER_SIZE + self.header.sample_count * SAMPLE_SIZE + self.header.policy_count * POLICY_SIZE
+            if len(self._mmap) != expected:
+                raise ValueError(f"dataset size mismatch: got {len(self._mmap)}, expected {expected}")
+            if verify_crc:
+                crc = zlib.crc32(self._mmap[HEADER_SIZE:]) & 0xFFFF_FFFF
+                if crc != self.header.payload_crc32:
+                    raise ValueError(f"CRC mismatch: {crc:08x} != {self.header.payload_crc32:08x}")
+            if verify_semantics:
                 self.validate_semantics()
-            except Exception:
-                self.close()
-                raise
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         mm = getattr(self, "_mmap", None)
@@ -204,8 +201,27 @@ class TrainingShard:
             expected_order = 1
         if order_key != expected_order:
             raise ValueError("move ordering cache is inconsistent")
-        if not is_capture and from_sq == to_sq:
-            raise ValueError("quiet move source equals destination")
+        if to_sq != from_sq and ((white | black) >> to_sq) & 1:
+            raise ValueError("move destination is occupied")
+        if not is_capture:
+            fr, tr = from_sq // 4, to_sq // 4
+            ff, tf = 2*(from_sq & 3)+(fr & 1), 2*(to_sq & 3)+(tr & 1)
+            dr, df = tr-fr, tf-ff
+            if abs(dr) != abs(df) or dr == 0:
+                raise ValueError("quiet move is not diagonal")
+            if moving_king:
+                for i in range(1, abs(dr)):
+                    r = fr + i*(1 if dr > 0 else -1)
+                    f = ff + i*(1 if df > 0 else -1)
+                    if ((white | black) >> (r*4+f//2)) & 1:
+                        raise ValueError("quiet king move crosses a piece")
+                if promotes:
+                    raise ValueError("a king cannot promote again")
+            else:
+                if dr != (1 if side == 0 else -1):
+                    raise ValueError("illegal quiet man move")
+                if bool(promotes) != (tr == (7 if side == 0 else 0)):
+                    raise ValueError("incorrect quiet promotion")
 
     def validate_semantics(self) -> None:
         trajectory = hashlib.sha256()

@@ -1,8 +1,11 @@
 //! Experimental persistent Python/Torch inference process. The protocol is
 //! little-endian and never serializes Rust struct layout.
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+use std::process::{Child, Command, Stdio};
 
 use crate::{encode_state, BatchEvaluationRequest, BatchEvaluator, CacheEpoch,
     EvaluationError, ModelError, ModelHeader, Move, Wdl, NN_INPUT_PLANES, NN_CELLS};
@@ -10,10 +13,19 @@ use crate::{encode_state, BatchEvaluationRequest, BatchEvaluator, CacheEpoch,
 pub const GPU_MAX_BATCH: usize = 256;
 pub const GPU_MAX_CLIENTS: usize = 32;
 
+// The caller owns the child, while a single I/O thread owns the pipes. A
+// deadline therefore covers pipe writes, flushes AND reads (including hello).
+// No protocol retry is possible after a partial request or response.
+struct Exchange {
+    packet: Vec<u8>,
+    reply: Vec<u8>,
+}
+
 pub struct PythonNetwork {
     child: Child,
-    input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>,
+    send: Option<Sender<Exchange>>,
+    receive: Receiver<io::Result<Exchange>>,
+    timeout: Duration,
     epoch: CacheEpoch,
     packet: Vec<u8>,
     reply: Vec<u8>,
@@ -23,16 +35,43 @@ impl PythonNetwork {
     pub fn spawn(python: &str, script: &Path, model: &Path, header: ModelHeader,
                  device: &str) -> Result<Self, ModelError> {
         if device != "cpu" && device != "cuda" { return Err(ModelError::ArchitectureMismatch); }
+        let timeout = match std::env::var("AZ_TORCH_TIMEOUT_SECS") {
+            Ok(value) => value.parse::<u64>().ok().filter(|n| (1..=300).contains(n))
+                .map(Duration::from_secs).ok_or(ModelError::Io)?,
+            Err(std::env::VarError::NotPresent) => Duration::from_secs(120),
+            Err(_) => return Err(ModelError::Io),
+        };
+        Self::spawn_with_timeout(python, script, model, header, device, timeout)
+    }
+
+    fn spawn_with_timeout(python: &str, script: &Path, model: &Path, header: ModelHeader,
+                          device: &str, timeout: Duration) -> Result<Self, ModelError> {
         let mut child = Command::new(python).arg("-u").arg(script).arg(model)
             .arg(device).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().map_err(|_| ModelError::Io)?;
-        let input = BufWriter::new(child.stdin.take().expect("piped stdin"));
-        let output = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut net = Self { child, input, output,
-            epoch: CacheEpoch::new(header.model_family, header.model_version),
+        let mut input = BufWriter::new(child.stdin.take().expect("piped stdin"));
+        let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (send, jobs) = mpsc::channel::<Exchange>();
+        let (done, receive) = mpsc::channel();
+        if thread::Builder::new().name("rdz-torch-io".into()).spawn(move || {
+            while let Ok(mut job) = jobs.recv() {
+                let result = input.write_all(&job.packet).and_then(|_| input.flush())
+                    .and_then(|_| output.read_exact(&mut job.reply));
+                let failed = result.is_err();
+                if done.send(result.map(|_| job)).is_err() || failed {
+                    break;
+                }
+            }
+        }).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ModelError::Io);
+        }
+        let mut net = Self { child, send: Some(send), receive, timeout,
+            epoch: CacheEpoch::for_weights(header.model_family, header.model_version, header.weights_crc32),
             packet: Vec::new(), reply: Vec::new() };
-        let mut hello = [0; 24];
-        net.output.read_exact(&mut hello).map_err(|_| ModelError::Io)?;
+        net.exchange(24).map_err(|_| ModelError::Io)?;
+        let hello = &net.reply;
         if &hello[..4] != b"AZG1"
             || u64::from_le_bytes(hello[4..12].try_into().unwrap()) != header.model_family
             || u64::from_le_bytes(hello[12..20].try_into().unwrap()) != header.model_version
@@ -41,12 +80,39 @@ impl PythonNetwork {
         }
         Ok(net)
     }
+
+    fn stop(&mut self) {
+        self.send.take();
+        // Closing the child releases its pipe endpoints. Do not join the
+        // I/O thread: an inherited pipe in a misbehaving child may stay open.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn exchange(&mut self, reply_len: usize) -> Result<(), EvaluationError> {
+        let send = self.send.as_ref().ok_or(EvaluationError::Unavailable)?;
+        self.reply.resize(reply_len, 0);
+        let job = Exchange {
+            packet: std::mem::take(&mut self.packet),
+            reply: std::mem::take(&mut self.reply),
+        };
+        if send.send(job).is_ok() {
+            if let Ok(Ok(job)) = self.receive.recv_timeout(self.timeout) {
+                self.packet = job.packet;
+                self.reply = job.reply;
+                return Ok(());
+            }
+        }
+        eprintln!("Torch inference I/O failed or exceeded {:?}; stopping worker", self.timeout);
+        self.stop();
+        Err(EvaluationError::Unavailable)
+    }
+
 }
 
 impl Drop for PythonNetwork {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 
@@ -79,24 +145,97 @@ impl BatchEvaluator for PythonNetwork {
                 self.packet.extend_from_slice(&mv.raw().to_le_bytes());
             }
         }
-        self.input.write_all(&self.packet).and_then(|_| self.input.flush())
-            .map_err(|_| EvaluationError::Unavailable)?;
-        self.reply.resize((requests.len()*3 + moves.len())*4, 0);
-        self.output.read_exact(&mut self.reply).map_err(|_| EvaluationError::Unavailable)?;
-        let mut values = self.reply.chunks_exact(4).map(|s| f32::from_le_bytes(s.try_into().unwrap()));
-        // Validate the entire reply before making it available to MCTS.
+        self.exchange((requests.len()*3 + moves.len())*4)?;
+        // First pass: validate every distribution before mutating caller buffers.
         let valid = |xs: &[f32]| xs.iter().all(|x| x.is_finite() && *x >= 0.0 && *x <= 1.0)
             && (xs.is_empty() || (xs.iter().sum::<f32>() - 1.0).abs() <= 1e-4);
+        let valid_reply = {
+            let mut values = self.reply.chunks_exact(4).map(|s| f32::from_le_bytes(s.try_into().unwrap()));
+            let mut ok = true;
+            for _ in requests {
+                let a = [values.next().unwrap(), values.next().unwrap(), values.next().unwrap()];
+                ok &= valid(&a);
+            }
+            for req in requests {
+                let mut sum = 0.0f32;
+                for _ in 0..req.move_count {
+                    let x = values.next().unwrap();
+                    ok &= x.is_finite() && (0.0..=1.0).contains(&x);
+                    sum += x;
+                }
+                ok &= req.move_count == 0 || (sum - 1.0).abs() <= 1e-4;
+            }
+            ok
+        };
+        if !valid_reply {
+            self.stop();
+            return Err(EvaluationError::InvalidOutput);
+        }
+        let mut values = self.reply.chunks_exact(4).map(|s| f32::from_le_bytes(s.try_into().unwrap()));
         for w in &mut wdls[..requests.len()] {
-            let a = [values.next().unwrap(), values.next().unwrap(), values.next().unwrap()];
-            if !valid(&a) { return Err(EvaluationError::InvalidOutput); }
-            *w = Wdl { win: a[0], draw: a[1], loss: a[2] };
+            *w = Wdl { win: values.next().unwrap(), draw: values.next().unwrap(), loss: values.next().unwrap() };
         }
         for (p, x) in priors[..moves.len()].iter_mut().zip(values) { *p = x; }
-        for req in requests {
-            let start = req.move_offset as usize;
-            if !valid(&priors[start..start + req.move_count as usize]) { return Err(EvaluationError::InvalidOutput); }
-        }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::Architecture;
+    use std::fs;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn script(contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "az-hung-worker-{}-{}.sh", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn header() -> ModelHeader {
+        ModelHeader { architecture: Architecture::Small, model_family: 0,
+            model_version: 0, weights_crc32: 0 }
+    }
+
+    #[test]
+    fn handshake_has_a_deadline() {
+        let path = script("while :; do :; done\n");
+        let started = Instant::now();
+        let result = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
+            header(), "cpu", Duration::from_millis(200));
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(ModelError::Io)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stalled_read_is_fatal() {
+        let path = script(&format!("printf 'AZG1{}'\nwhile :; do :; done\n",
+            "\\000".repeat(20)));
+        let mut network = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
+            header(), "cpu", Duration::from_secs(2)).unwrap();
+        fs::remove_file(path).unwrap();
+        network.timeout = Duration::from_millis(200);
+        let started = Instant::now();
+        assert_eq!(network.exchange(4), Err(EvaluationError::Unavailable));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stalled_write_is_fatal() {
+        let path = script(&format!("printf 'AZG1{}'\nwhile :; do :; done\n",
+            "\\000".repeat(20)));
+        let mut network = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
+            header(), "cpu", Duration::from_secs(2)).unwrap();
+        fs::remove_file(path).unwrap();
+        network.timeout = Duration::from_millis(200);
+        network.packet.resize(2 * 1024 * 1024, 0);
+        let started = Instant::now();
+        assert_eq!(network.exchange(4), Err(EvaluationError::Unavailable));
+        assert_eq!(network.exchange(4), Err(EvaluationError::Unavailable));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

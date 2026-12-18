@@ -202,24 +202,24 @@ if engine.is_file():
                "--window", "10", "--validation", "0", "--minimum", "0.1", "--until", "3"]
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
         subprocess.run(cmd, check=True, env=env, timeout=300)
-        state = root / "auto-test/state.json"
+        state = root / "auto-test35/state.json"
         saved = state.read_bytes()
         assert json.loads(saved)["latest"] == 3
         assert json.loads(saved)["config"]["temperature_plies"] == 20
-        assert "temperature_plies=20" in next((root / "auto-test").rglob("worker.meta")).read_text()
+        assert "temperature_plies=20" in next((root / "auto-test35").rglob("worker.meta")).read_text()
         budget = json.loads(saved)["budget"]
         assert budget["source"] == 2 and budget["fresh"] == budget["samples"] < budget["window"]
         assert budget["steps"] == math.ceil(budget["samples"]/256)
         subprocess.run(cmd, check=True, env=env, timeout=60)
         assert state.read_bytes() == saved
-        shard_path = next((root / "auto-test").rglob("*.rdz"))
+        shard_path = next((root / "auto-test35").rglob("*.rdz"))
         original = shard_path.read_bytes()
         shard_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
         failed = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60)
         assert failed.returncode and "replay changed" in failed.stderr
         assert state.read_bytes() == saved
         shard_path.write_bytes(original)
-        assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
+        assert len(list((root / "auto-test35").glob("v*/part*/summary.json"))) == 2
         print("automatic training v1 -> v2 -> v3 and restart OK")
 
         # Use distinct real trained weights for both colours in a paired arena.
@@ -227,8 +227,8 @@ if engine.is_file():
         subprocess.run(["cargo", "build", "--release", "--example", "nn_match"],
                        cwd=repo, check=True)
         arena = engine.with_name("nn_match")
-        a = root / "auto-test/v000003/model.rdnn"
-        b = root / "auto-test/v000002/model.rdnn"
+        a = root / "auto-test35/v000003/model.rdnn"
+        b = root / "auto-test35/v000002/model.rdnn"
         def match(first, second, torch_backend):
             arena_env = env.copy()
             arena_env.pop("AZ_TORCH_DEVICE", None)
@@ -259,8 +259,8 @@ if engine.is_file():
         resumed = json.loads(state.read_text())
         assert resumed["latest"] == 4 and resumed["champion"] == 2
         assert "pending_pairs" not in resumed
-        assert (root / "auto-test/v000003/arena.json").is_file()
-        history = json.loads((root / "auto-test/progress.json").read_text())["history"]
+        assert (root / "auto-test35/v000003/arena.json").is_file()
+        history = json.loads((root / "auto-test35/progress.json").read_text())["history"]
         assert [r["version"] for r in history] == [2, 3, 4]
         assert history[-1]["parent"]["opponent"] == 3 and history[-1]["arena"]["opponent"] == 2
         assert history[-1]["checks_without_promotion"] == 2 and history[-1]["games_hour"] > 0
@@ -280,11 +280,11 @@ if engine.is_file():
         cmd[3:3] = ["--grow-at", "3=10x128", "--grow-at", "5=15x128"]
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto34/state.json").read_text())
+        production = json.loads((root/"auto35/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["performance"]["architecture"] == "10x128"
         assert production["champion_sha256"] == interrupted["champion_sha256"]
-        wide = root / "auto34/v000003/model.rdnn"
+        wide = root / "auto35/v000003/model.rdnn"
         match(wide, b, True)
         short = subprocess.run([engine, wide, root/"wide", "2", "4", "2", "123", "wide", "1", "1", "0"],
                        cwd=repo, env=dict(env, AZ_TORCH_DEVICE="cpu"), capture_output=True, text=True, timeout=120)

@@ -170,8 +170,7 @@ fn lock_state(inner: &SharedInner) -> MutexGuard<'_, State> {
     inner.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn fail_service(inner: &SharedInner) {
-    let mut state = lock_state(inner);
+fn fail_locked(inner: &SharedInner, state: &mut State) {
     state.shutdown = true;
     for slot in &mut state.slots {
         if slot.state == SlotState::Pending || slot.state == SlotState::Processing {
@@ -180,6 +179,10 @@ fn fail_service(inner: &SharedInner) {
         }
     }
     inner.cv.notify_all();
+}
+
+fn fail_service(inner: &SharedInner) {
+    fail_locked(inner, &mut lock_state(inner));
 }
 
 pub struct SharedInferenceHub {
@@ -200,7 +203,7 @@ impl SharedInferenceHub {
         if !backend.is_available() {
             return Err(ModelError::ArchitectureMismatch);
         }
-        let epoch = CacheEpoch::new(header.model_family, header.model_version);
+        let epoch = CacheEpoch::for_weights(header.model_family, header.model_version, header.weights_crc32);
         Self::spawn_service(epoch, backend.name(), SHARED_MAX_CLIENTS, NN_CPU_BATCH,
             config, move |inner| {
                 let mut net = CpuNetwork::new_with_backend(&weights, header, backend).map_err(|_| ())?;
@@ -315,6 +318,7 @@ impl BatchEvaluator for SharedInferenceClient {
         }
         if end != legal_moves.len() { return Err(EvaluationError::InvalidOutput); }
         let wait_started = Instant::now();
+        let timeout = Duration::from_secs(600);
         let mut guard = lock_state(&self.inner);
         if guard.shutdown {
             return Err(EvaluationError::Unavailable);
@@ -323,11 +327,13 @@ impl BatchEvaluator for SharedInferenceClient {
             if guard.shutdown {
                 return Err(EvaluationError::Unavailable);
             }
-            guard = self
-                .inner
-                .cv
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let remaining = timeout.saturating_sub(wait_started.elapsed());
+            if remaining.is_zero() {
+                fail_locked(&self.inner, &mut guard);
+                return Err(EvaluationError::Unavailable);
+            }
+            guard = self.inner.cv.wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
         if guard.shutdown {
             return Err(EvaluationError::Unavailable);
@@ -382,11 +388,13 @@ impl BatchEvaluator for SharedInferenceClient {
                     return Err(EvaluationError::Unavailable);
                 }
                 _ => {
-                    guard = self
-                        .inner
-                        .cv
-                        .wait(guard)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let remaining = timeout.saturating_sub(wait_started.elapsed());
+                    if remaining.is_zero() {
+                        fail_locked(&self.inner, &mut guard);
+                        return Err(EvaluationError::Unavailable);
+                    }
+                    guard = self.inner.cv.wait_timeout(guard, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
             }
         }
@@ -549,11 +557,17 @@ fn service_loop(
                 }
             }
             Err(err) => {
-                for i in 0..req_len {
-                    let slot = &mut guard.slots[map_slot[i]];
-                    slot.error = Some(err);
-                    slot.state = SlotState::Failed;
+                // Backend failures cannot be recovered within a running hub.
+                // A partially processed batch must never be published.
+                for slot in &mut guard.slots {
+                    if slot.state == SlotState::Pending || slot.state == SlotState::Processing {
+                        slot.error = Some(err);
+                        slot.state = SlotState::Failed;
+                    }
                 }
+                guard.shutdown = true;
+                inner.cv.notify_all();
+                return Err(());
             }
         }
         inner.cv.notify_all();
