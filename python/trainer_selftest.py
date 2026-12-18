@@ -267,6 +267,15 @@ if engine.is_file():
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["champion_sha256"] == interrupted["champion_sha256"]
         print("production v2 import and v3 handoff OK")
+        output = subprocess.check_output([
+            sys.executable, str(repo/"python/architecture_bench.py"), str(root/"replay/run_gen001"),
+            "--device", "cpu", "--batch", "2", "--warmup", "1", "--steps", "1"
+        ], env=env, text=True, timeout=180)
+        rows = [json.loads(line) for line in output.splitlines()]
+        assert len({r["batch_sha256"] for r in rows}) == 1
+        assert [(r["blocks"], r["channels"]) for r in rows] == [(6,64), (10,128), (15,128)]
+        assert all(r["training"]["positions_sec"] > 0 and r["inference"]["positions_sec"] > 0 for r in rows)
+        print("architecture sizes", [r["parameters"] for r in rows])
 
 from test_arena_control import test_control
 test_control()
@@ -290,3 +299,6 @@ if engine.is_file():
 
 from test_progress import test_progress
 test_progress()
+
+from test_architecture import test_architecture
+test_architecture()

@@ -85,6 +85,8 @@ def _parse_header(data: bytes, expected_weights: int) -> ModelMetadata:
 
 
 def load_rdnn(model: RussianDraughtsNet, path: str | Path) -> ModelMetadata:
+    if model.channels != CHANNELS or len(model.blocks) != RESIDUAL_BLOCKS:
+        raise ValueError("RDNN requires the production 6x64 architecture")
     path = Path(path)
     data = path.read_bytes()
     expected = expected_weight_count(model)
@@ -112,6 +114,8 @@ def load_rdnn(model: RussianDraughtsNet, path: str | Path) -> ModelMetadata:
 
 
 def export_rdnn(model: RussianDraughtsNet, path: str | Path, model_version: int, model_family: int = MODEL_FAMILY) -> ModelMetadata:
+    if model.channels != CHANNELS or len(model.blocks) != RESIDUAL_BLOCKS:
+        raise ValueError("RDNN requires the production 6x64 architecture")
     path = Path(path)
     weights = flatten_weights(model)
     payload = weights.tobytes(order="C")

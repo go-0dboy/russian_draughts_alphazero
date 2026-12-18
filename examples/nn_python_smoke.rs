@@ -2,7 +2,7 @@
 //! variable legal move counts. CPU serves as the FP32 reference.
 use russian_draughts_engine::{best_cpu_backend, generate_moves, load_model,
     BatchEvaluationRequest, BatchEvaluator, CpuNetwork, EvaluationState, Game,
-    Move, Wdl, NN_WEIGHT_COUNT, DEFAULT_MOVE_BUFFER_CAPACITY, SharedInferenceHub, SharedInferenceConfig};
+    Move, Position, Side, Wdl, NN_WEIGHT_COUNT, DEFAULT_MOVE_BUFFER_CAPACITY, SharedInferenceHub, SharedInferenceConfig};
 use russian_draughts_engine::python_inference::PythonNetwork;
 use std::{fs::File, path::Path};
 
@@ -25,8 +25,30 @@ fn main() {
     let mut expect_p = Vec::new();
     let mut expect_w = Vec::new();
     for i in 0..32 {
+        // Preserve the first 29 histories, then exercise equal endpoints
+        // with distinct capture masks, color rotation and mid-turn promotion.
+        let king = 1u32 << 9;
+        let men = (1u32 << 6) | (1 << 13) | (1 << 14) | (1 << 19);
+        if i == 29 {
+            game = Game::new(Position { white: king, black: men, kings: king, side_to_move: Side::White });
+        } else if i == 30 {
+            game = Game::new(Position { white: men.reverse_bits(), black: king.reverse_bits(),
+                kings: king.reverse_bits(), side_to_move: Side::Black });
+        } else if i == 31 {
+            game = Game::new(Position { white: 1 << 20, black: (1 << 25) | (1 << 22),
+                kings: 0, side_to_move: Side::White });
+        }
         let mut buf = [Move::EMPTY; DEFAULT_MOVE_BUFFER_CAPACITY];
         let count = generate_moves(game.position(), &mut buf);
+        if i == 29 || i == 30 {
+            let last = if i == 29 { 2 } else { 29 };
+            let pair: Vec<_> = buf[..count].iter().filter(|m| m.to() == last && m.capture_count() == 3).collect();
+            assert_eq!(pair.len(), 2);
+            assert_ne!(pair[0].captures(), pair[1].captures());
+        } else if i == 31 {
+            assert_eq!(count, 2);
+            assert!(buf[..count].iter().all(|m| m.promotes() && m.capture_count() == 2));
+        }
         if count == 0 { game = Game::initial(); continue; }
         let mut req = BatchEvaluationRequest { state: EvaluationState::from_game(&game),
             move_offset: 0, move_count: count as u16, _reserved: 0 };
