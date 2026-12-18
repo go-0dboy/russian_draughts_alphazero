@@ -88,10 +88,10 @@ def main():
     parser.add_argument("model")
     parser.add_argument("device", choices=["cpu", "cuda"])
     args = parser.parse_args()
-    mode = os.environ.get("AZ_TORCH_CODEC", "scalar")
+    mode = os.environ.get("AZ_TORCH_CODEC", "vector")
     if mode not in DECODERS:
         raise ValueError("AZ_TORCH_CODEC must be scalar or vector")
-    softmax = os.environ.get("AZ_TORCH_SOFTMAX", "scalar")
+    softmax = os.environ.get("AZ_TORCH_SOFTMAX", "segmented")
     if softmax not in NORMALIZERS:
         raise ValueError("AZ_TORCH_SOFTMAX must be scalar or segmented")
     every = int(os.environ.get("AZ_TORCH_PROFILE_EVERY", "0"))
