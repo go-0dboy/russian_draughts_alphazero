@@ -297,7 +297,8 @@ GPU, затем разгрузить policy head. Измерять каждый 
 Все четыре режима: CUDA Rust/Torch parity на candidate_v2 перед
 self-play, 3 matched seed, 64 games, 32x256, 800 MCTS; затем по
 одному профилю. Отдельно измеряем device_expand, H2D, decode и forward.
-Сопоставляем replay/s, NN/s, долю публикаций и технические ошибки;
+Сопоставляем replay/s, NN/s, долю публикаций, технические ошибки,
+пики PyTorch allocated/reserved GPU memory (cumulative process peak);
 не принимаем только по синтетике. Умолчания host/dense до результатов.
 Не переносим новый head в production trainer в этом эксперименте.
 

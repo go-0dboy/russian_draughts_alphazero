@@ -22,6 +22,7 @@ FIELDS = {
 def summarize(path):
     row = {"run": path.stem}
     stage = {}
+    peaks = {}
     coverage = dict(batches=0, positions=0, moves=0, request_bytes=0, reply_bytes=0)
     for line in path.read_text().splitlines():
         if line.startswith("AZ_BENCH_CONFIG "):
@@ -37,6 +38,9 @@ def summarize(path):
             data = json.loads(line.removeprefix("AZ_NN_PROFILE "))
             for key in coverage:
                 coverage[key] += data[key]
+            for key in ("gpu_peak_allocated_bytes", "gpu_peak_reserved_bytes"):
+                if key in data:
+                    peaks[key] = max(peaks.get(key, 0), data[key])
             for key, value in data["stage_ms"].items():
                 stage[key] = stage.get(key, 0.0) + value
         elif line.startswith('{"games":'):
@@ -50,7 +54,7 @@ def summarize(path):
         raise ValueError(f"missing result: {path}")
     if stage:
         total = sum(stage.values())
-        row["profile"] = dict(**coverage, stage_ms=stage,
+        row["profile"] = dict(**coverage, **peaks, stage_ms=stage,
                               stage_pct={k: 100*v/total for k, v in stage.items()},
                               service_covered_pct=100*coverage["batches"]/row["nn_batches"])
     return row

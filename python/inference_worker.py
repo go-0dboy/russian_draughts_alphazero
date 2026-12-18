@@ -89,11 +89,16 @@ class BatchProfile:
         self.request_bytes += 4 + n * (5 + self.state_bytes) + moves * 8
         self.reply_bytes += 4 * (3 * n + moves)
         if self.batches >= self.every:
+            # Cumulative process peaks; sampling only at profile intervals.
+            memory = {}
+            if self.device.startswith("cuda"):
+                memory = dict(gpu_peak_allocated_bytes=torch.cuda.max_memory_allocated(self.device),
+                              gpu_peak_reserved_bytes=torch.cuda.max_memory_reserved(self.device))
             print("AZ_NN_PROFILE " + json.dumps(dict(
                 codec=self.mode, softmax=self.softmax, ipc=self.ipc, expand=self.expand, head=self.head, device=self.device, total_batches=self.total_batches,
                 batches=self.batches, positions=self.positions, moves=self.moves,
                 request_bytes=self.request_bytes, reply_bytes=self.reply_bytes,
-                stage_ms={k: v / 1e6 for k, v in self.times.items()},
+                stage_ms={k: v / 1e6 for k, v in self.times.items()}, **memory,
             )), file=sys.stderr, flush=True)
             self.reset()
 
