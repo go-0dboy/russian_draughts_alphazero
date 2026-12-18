@@ -61,7 +61,8 @@ class RussianDraughtsNet(nn.Module):
             x = block(x)
         return x
 
-    def forward(self, states, owners, from_sq, to_sq, capmask, meta):
+    def forward(self, states, owners, from_sq, to_sq, capmask, meta,
+                capture_indices=None, capture_offsets=None):
         feat = self.trunk(states)
         cells = self.cells
         flat = feat.flatten(2)  # [B,C,64]
@@ -72,13 +73,30 @@ class RussianDraughtsNet(nn.Module):
         if owners.numel() == 0:
             return value_logits, feat.new_empty((0,))
 
-        move_playable = playable.index_select(0, owners)  # [M,C,32]
-        gather_from = from_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
-        gather_to = to_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
-        from_feat = move_playable.gather(2, gather_from).squeeze(2)
-        to_feat = move_playable.gather(2, gather_to).squeeze(2)
         cap_count = capmask.sum(dim=1, keepdim=True).clamp_min(1.0)
-        captured_feat = (move_playable * capmask.unsqueeze(1)).sum(dim=2) / cap_count
+        if capture_indices is None and capture_offsets is None:
+            move_playable = playable.index_select(0, owners)  # [M,C,32]
+            gather_from = from_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
+            gather_to = to_sq.view(-1, 1, 1).expand(-1, self.channels, 1)
+            from_feat = move_playable.gather(2, gather_from).squeeze(2)
+            to_feat = move_playable.gather(2, gather_to).squeeze(2)
+            captured_feat = (move_playable * capmask.unsqueeze(1)).sum(dim=2) / cap_count
+        else:
+            if capture_indices is None or capture_offsets is None:
+                raise ValueError("both capture index tensors are required")
+            # Direct gather from [B,32,C]; no per-move board copy.
+            squares = playable.transpose(1, 2).contiguous()
+            from_feat = squares[owners, from_sq]
+            to_feat = squares[owners, to_sq]
+            # One bag per move, indices are owner*32+captured square.
+            # Empty bags contribute an exact zero vector.
+            if capture_indices.numel() == 0:
+                captured_feat = feat.new_zeros((owners.numel(), self.channels))
+            else:
+                captured_feat = F.embedding_bag(
+                    capture_indices, squares.reshape(-1, self.channels),
+                    capture_offsets, mode="sum", include_last_offset=True,
+                ) / cap_count
         move_global = global_feat.index_select(0, owners)
         from_1h = F.one_hot(from_sq, 32).to(feat.dtype)
         to_1h = F.one_hot(to_sq, 32).to(feat.dtype)

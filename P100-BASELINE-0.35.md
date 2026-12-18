@@ -265,3 +265,48 @@ read 5.950 с / 10.33%, H2D 4.512 с / 7.83%, decode 3.400 с / 5.90%,
 softmax 0.753 с / 1.31%. Проценты относятся к сумме измеренных стадий
 (не CUDA utilization). Следующие опыты: перенести точное expansion на
 GPU, затем разгрузить policy head. Измерять каждый фактор отдельно.
+
+## Эксперимент 2.4b / 2.3b: GPU state expansion и indexed policy head
+
+В 2x2 эксперименте фиксируем AZG2, vector codec, segmented softmax,
+архитектуру, weights, MCTS и logical seed. Независимые факторы:
+
+- `AZ_TORCH_EXPAND=host|device`: вместо восстановления 10496 B на CPU
+  передаём 160 B int32 wire words на вычислительное устройство, там
+  byte lookup table 256x16 восстанавливает 32 piece planes, implicit
+  playable plane и 8 точных FP32 скаляров через reinterpret/view.
+  Проверка всех 41 planes побитно, включая Rust fixture, оба цвета,
+  нулевые/максимальные битовые маски и знак нуля.
+- `AZ_TORCH_HEAD=dense|indexed`: reference с копией [M,C,32] против
+  прямого gather from/to из [B,32,C] и exact capture pooling через
+  embedding_bag с owner*32+square, offsets и пустыми bags.
+  Не меняется legal mask, one-hot, meta, global features, параметры
+  FC и policy loss. Допускается малое отличие порядка FP32 суммы.
+  Проверка logits и градиентов всех параметров на 6x64 и 10x128,
+  mixed captures, quiet-only и empty legal lists; CPU и CUDA.
+  Training по умолчанию использует исходный head, пока не проверена
+  скорость обучения и численная устойчивость на реальном replay.
+
+| Режим | State expansion | Policy head |
+|---|---|---|
+| control | host | dense |
+| device | device | dense |
+| indexed | host | indexed |
+| both | device | indexed |
+
+Все четыре режима: CUDA Rust/Torch parity на candidate_v2 перед
+self-play, 3 matched seed, 64 games, 32x256, 800 MCTS; затем по
+одному профилю. Отдельно измеряем device_expand, H2D, decode и forward.
+Сопоставляем replay/s, NN/s, долю публикаций и технические ошибки;
+не принимаем только по синтетике. Умолчания host/dense до результатов.
+Не переносим новый head в production trainer в этом эксперименте.
+
+```bash
+AZ_BENCH_SEED=20261224 AZ_FORWARD_REPEATS=3 bash bench_forward.sh \
+  "$HOME/az-bench/20261218T174512Z-ipc-17509/bin"
+```
+
+Двоичные файлы предыдущего IPC теста можно использовать только
+после проверки commit и SHA256; compact задаётся явно. Если они
+отсутствуют, запуск без аргумента соберёт только Rust binaries.
+Образ draughts-selfplay:0.35 и данные обучения не изменяются.

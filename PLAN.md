@@ -95,6 +95,10 @@ H2D 7.83%. Эксперимент 2.4b: перенести expansion на GPU с
 паритетом, затем 2.3b: оптимизировать policy head без копии
 [M,C,32]. Сохранить фиксированную архитектуру и targets; изменения
 измерять отдельно. Подробности P100-BASELINE-0.35.md.
+В PR нового эксперимента два независимых переключателя, 2x2 test
+(control/device/indexed/both), отдельная проверка полного tensor parity
+и logits/gradient parity. Production trainer сохраняет reference head.
+Сценарий `bench_forward.sh` (reuse Rust binary по хешу).
 
 | Очередь | Эксперимент | Критерий |
 |---|---|---|

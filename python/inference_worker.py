@@ -13,6 +13,8 @@ from model_io import load_rdnn, network_for_file
 from inference_codec import DECODERS
 from policy_normalization import NORMALIZERS
 from ipc_state_codec import DENSE_STATE_BYTES, COMPACT_STATE_BYTES, expand_compact
+from device_state_codec import DeviceStateExpander
+from policy_capture_index import capture_index
 
 MAX_BATCH = 256
 # Must match DEFAULT_MOVE_BUFFER_CAPACITY. Check before decoding/allocating.
@@ -57,10 +59,12 @@ class BatchProfile:
     include Rust serialization, request queuing, or the wait for the first byte.
     JSON goes strictly to stderr; stdout remains the binary protocol.
     """
-    def __init__(self, every, mode, device, softmax="scalar", ipc="dense"):
+    def __init__(self, every, mode, device, softmax="scalar", ipc="dense", expand="host", head="dense"):
         self.every, self.mode, self.device = every, mode, str(device)
         self.softmax = softmax
         self.ipc = ipc
+        self.expand = expand
+        self.head = head
         self.state_bytes = COMPACT_STATE_BYTES if ipc == "compact" else STATE_BYTES
         self.total_batches = 0
         self.reset()
@@ -86,7 +90,7 @@ class BatchProfile:
         self.reply_bytes += 4 * (3 * n + moves)
         if self.batches >= self.every:
             print("AZ_NN_PROFILE " + json.dumps(dict(
-                codec=self.mode, softmax=self.softmax, ipc=self.ipc, device=self.device, total_batches=self.total_batches,
+                codec=self.mode, softmax=self.softmax, ipc=self.ipc, expand=self.expand, head=self.head, device=self.device, total_batches=self.total_batches,
                 batches=self.batches, positions=self.positions, moves=self.moves,
                 request_bytes=self.request_bytes, reply_bytes=self.reply_bytes,
                 stage_ms={k: v / 1e6 for k, v in self.times.items()},
@@ -108,6 +112,12 @@ def main():
     ipc = os.environ.get("AZ_TORCH_IPC", "compact")
     if ipc not in ("dense", "compact"):
         raise ValueError("AZ_TORCH_IPC must be dense or compact")
+    expand_mode = os.environ.get("AZ_TORCH_EXPAND", "host")
+    if expand_mode not in ("host", "device") or (ipc == "dense" and expand_mode == "device"):
+        raise ValueError("AZ_TORCH_EXPAND must be host or device (compact only)")
+    head_mode = os.environ.get("AZ_TORCH_HEAD", "dense")
+    if head_mode not in ("dense", "indexed"):
+        raise ValueError("AZ_TORCH_HEAD must be dense or indexed")
     every = int(os.environ.get("AZ_TORCH_PROFILE_EVERY", "0"))
     if not 0 <= every <= 1_000_000:
         raise ValueError("AZ_TORCH_PROFILE_EVERY must be 0..1000000")
@@ -118,7 +128,8 @@ def main():
     meta = load_rdnn(net, args.model)
     device = torch.device(args.device)
     net.to(device).eval()
-    profile = BatchProfile(every, mode, device, softmax, ipc) if every else None
+    expander = DeviceStateExpander(device) if expand_mode == "device" else None
+    profile = BatchProfile(every, mode, device, softmax, ipc, expand_mode, head_mode) if every else None
     sync_gpu = profile is not None and device.type == "cuda"
     src, dst = sys.stdin.buffer, sys.stdout.buffer
     dst.write(struct.pack("<4sQQI", b"AZG2" if ipc == "compact" else b"AZG1", meta.model_family, meta.model_version, meta.payload_crc32))
@@ -138,21 +149,29 @@ def main():
             states, parts, counts, sides = read_payload(src, n, ipc)
             if profile:
                 profile.mark("read")
-            if ipc == "compact":
+            if ipc == "compact" and expander is None:
                 states = expand_compact(states)
             if profile:
                 profile.mark("state_expand")
             owners = np.repeat(np.arange(n, dtype=np.int64), counts)
             raw = np.concatenate(parts)
             fr, to, mask, features = decode(raw, sides[owners])
+            extra = capture_index(owners, mask) if head_mode == "indexed" else ()
             if profile:
                 profile.mark("decode")
+            state_input = states.view("<i4") if expander is not None else states
             inputs = [torch.as_tensor(x, device=device) for x in
-                      (states, owners, fr, to, mask, features)]
+                      (state_input, owners, fr, to, mask, features, *extra)]
             if sync_gpu:
                 torch.cuda.synchronize(device)
             if profile:
                 profile.mark("h2d")
+            if expander is not None:
+                inputs[0] = expander(inputs[0])
+                if sync_gpu:
+                    torch.cuda.synchronize(device)
+            if profile:
+                profile.mark("device_expand")
             wdl, logits = net(*inputs)
             if sync_gpu:
                 torch.cuda.synchronize(device)
