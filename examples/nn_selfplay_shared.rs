@@ -429,6 +429,8 @@ fn main() {
         }.expect("cannot start shared inference service");
         hubs.push(hub);
     }
+    // CPU services own their copies and Torch has already loaded the file.
+    drop(weights);
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
     let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();

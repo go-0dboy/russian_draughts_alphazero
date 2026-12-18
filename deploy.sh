@@ -27,7 +27,7 @@ container=(sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" -e AZ_TORC
 readonly_run=("${container[@]}" -v "$data:/data:ro" "$image")
 "${readonly_run[@]}" python python/server_check.py /data
 "${readonly_run[@]}" nn_python_smoke /data/models/candidate_v2.rdnn
-"${readonly_run[@]}" python python/architecture_bench.py /data/replay/run_gen001 --steps 2 --warmup 1
+"${readonly_run[@]}" python python/architecture_bench.py /data/replay/run_gen001 --steps 2 --warmup 1 --production-only
 case "$mode" in
   run)
     "${container[@]}" --name draughts-training -v "$data:/data" "$image" python -u python/auto_train.py /data --until 3 ;;

@@ -191,13 +191,7 @@ class MixedReplayDataset(torch.utils.data.Dataset):
                 continue
             if prevalidated:
                 raise ValueError("prevalidated replay needs per-shard counts")
-            # If full replay preflight has already run, open without repeating
-            # CRC/semantic validation. We still parse header/layout/size.
-            with TrainingShard(
-                path,
-                verify_crc=not self.prevalidated,
-                verify_semantics=not self.prevalidated,
-            ) as shard:
+            with TrainingShard(path) as shard:
                 if expected_count is not None and len(shard) != expected_count:
                     raise ValueError(
                         f"shard sample count changed after preflight: {path}: "

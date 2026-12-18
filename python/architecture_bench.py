@@ -80,6 +80,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("replay", type=Path)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
+    parser.add_argument("--production-only", action="store_true")
     parser.add_argument("--batch", type=int, default=256)
     parser.add_argument("--steps", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=5)
@@ -101,12 +102,14 @@ def main():
     info = dict(device=torch.cuda.get_device_name() if gpu else "cpu", torch=torch.__version__,
                 cuda=torch.version.cuda, batch=a.batch, steps=a.steps, warmup=a.warmup,
                 moves=len(data[2]), batch_sha256=digest.hexdigest())
-    for size in SIZES:
+    for size in (SIZES[:1] if a.production_only else SIZES):
         if gpu:
             torch.cuda.empty_cache()
         try:
             result = measure(size, data, a.steps, a.warmup)
         except torch.cuda.OutOfMemoryError:
+            if a.production_only:
+                raise
             result = dict(error="out_of_memory")
         print(json.dumps(dict(**info, blocks=size[0], channels=size[1], **result)), flush=True)
 
