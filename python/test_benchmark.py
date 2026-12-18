@@ -1,0 +1,50 @@
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+from benchmark import cases, digest, engine, evaluate, spec
+
+
+def test_benchmark(repo=None):
+    assert spec([1, 3, 17]) == "2:4:1,5"
+    root = [4095, 4293918720, 0, 0]
+    moves = [[8, 12, 0]]
+    gid = hashlib.sha256(json.dumps([root, moves], separators=(",", ":")).encode()).hexdigest()
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        path = folder / "reference.games.jsonl"
+        path.write_text(json.dumps(dict(root=root, moves=moves, game_id=gid)) + "\n")
+        for seed in range(10000):
+            bucket = int(hashlib.sha256(f"corpus-v2/1:{seed}:{gid}".encode()).hexdigest()[:16], 16)%100
+            if 85 <= bucket < 90:
+                break
+        manifest = dict(format="corpus-v2/1", seed=seed, files={path.name: digest(path)})
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        _, data = cases(folder, "reference", 0, 1)
+        assert data == {(): "9:13:-"}
+        for bad in ("arena", "reference"):
+            other = folder / (bad + ".games.jsonl")
+            other.write_bytes(path.read_bytes())
+            manifest["files"][other.name] = digest(other) if bad == "arena" else "bad"
+            (folder / "manifest.json").write_text(json.dumps(manifest))
+            try:
+                cases(folder, bad, 0, 1)
+            except ValueError:
+                continue
+            raise AssertionError(bad)
+    with patch("benchmark.match", side_effect=[1, None, 1, 0.5]):
+        result = evaluate(None, True, [(), ()], 10)
+        assert result["score"] == 0.75 and result["excluded_pairs"] == 1
+    if repo:
+        with engine([repo/"target/debug/examples/nn_bench", repo/"models/bootstrap_a2_v1.rdnn", "16"],
+                    "ready nn-bench/1") as nn:
+            assert evaluate(nn, None, data, 10)["tested"] == 1
+            assert nn("play 9:13:-") == "ok"
+            assert nn("status") == "live"
+    print("benchmark OK")
+
+
+if __name__ == "__main__":
+    test_benchmark()
