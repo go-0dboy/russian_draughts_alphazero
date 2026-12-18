@@ -208,7 +208,11 @@ def cycle(args, home, env):
                "--replay-ratio", args.replay_ratio, "--batch-size", 256, "--seed", 20261219+v, "--val-fraction", args.validation,
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
-        cmd += ["--architecture", args.architecture]
+        target = args.architecture
+        for generation, size in args.grow_at:
+            if generation <= v+1:
+                target = size
+        cmd += ["--architecture", target]
         cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
         check_space(home, args.reserve)
         started = time.monotonic()
@@ -242,6 +246,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("data", type=Path)
     p.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
+    p.add_argument("--grow-at", action="append", default=[], metavar="VERSION=SIZE")
     p.add_argument("--until", type=int, required=True, help="absolute target version")
     p.add_argument("--bootstrap", action="store_true", help="isolated test starting at v1")
     p.add_argument("--engine", default="nn_selfplay_shared")
@@ -258,6 +263,18 @@ def main():
     p.add_argument("--reserve", type=int, default=5)
     p.add_argument("--prune", action="store_true")
     args = p.parse_args()
+    schedule = []
+    previous = 1 if args.bootstrap else 2
+    sizes = ["auto", "6x64", "10x128", "15x128"]
+    current = args.architecture
+    for item in args.grow_at:
+        version, _, size = item.partition("=")
+        if (not version.isdecimal() or int(version) <= previous or size not in sizes[2:]
+                or sizes.index(size) <= sizes.index(current)):
+            p.error("expected increasing --grow-at VERSION=10x128 or VERSION=15x128")
+        previous, current = int(version), size
+        schedule.append([previous, current])
+    args.grow_at = schedule
     if not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0:
         p.error("invalid replay ratio")
     if not 0 <= args.temperature_plies <= 256:

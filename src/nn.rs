@@ -90,7 +90,7 @@ fn take_u64(bytes: &[u8], at: usize) -> u64 {
     ])
 }
 
-/// Load the fixed v1 model into caller-owned contiguous f32 storage.
+/// Load a validated RDNN model into caller-owned contiguous f32 storage.
 pub fn load_model<R: Read>(
     reader: &mut R,
     weights: &mut [f32],

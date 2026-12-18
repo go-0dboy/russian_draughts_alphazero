@@ -1,11 +1,44 @@
-# Русские шашки AlphaZero 0.32.0
+# Русские шашки AlphaZero 0.33.0
 
-## 0.32 — аудит нейросети и тест P100
+## 0.33 — выбор сети и перенос весов
 
-Рабочая модель RDNN остаётся 6×64. Автоцикл использует прежний каталог
-auto31. Варианты 10×128 и 15×128 доступны только в PyTorch для замеров.
-Запись и чтение RDNN для них запрещены до реализации соответствующего Rust
-backend. Веса и состояние оптимизатора производственного запуска не меняются.
+Rust выбирает по заголовку одно из трёх ядер с фиксированными границами
+SIMD. Все три размера доступны в самоигре, обучении и на арене. Соперники
+могут иметь разную архитектуру. Формат RDNN 2 использует прежний заголовок
+64 байта, little-endian. Версия формата по смещению 8, число каналов 16,
+блоков 18, ширина Policy 24 (4C + 104), число весов 28, CRC32 весов 48.
+Сохранено чтение RDNN 1 для исходной сети и уже обученной v2 размером 6×64.
+Номер поколения независим от версии формата.
+
+По умолчанию auto_train.py наследует размер родителя. Новая серия auto33
+стартует с v2 и gen001. Для эксперимента можно при первом запуске задать
+план роста. Пример после сборки образа, с отдельной копией входных данных
+в ~/az-growth и без параллельного запуска службы на том же каталоге
+
+```bash
+sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+  -v "$HOME/az-growth:/data" draughts-selfplay:0.33 \
+  python -u python/auto_train.py /data --until 12 \
+  --grow-at 5=10x128 --grow-at 10=15x128
+```
+
+Это пример расписания, оптимальные поколения перехода ещё не измерены.
+Повторяйте тот же план при перезапуске. Для v5 партии собирает v4, затем
+перед обучением v5 расширяются веса. В train.py доступен прямой выбор
+--architecture 10x128 с --init-rdnn или --continue-checkpoint.
+При --resume изменение размера и уменьшение сети запрещены.
+
+Дополнительные каналы получают независимые веса. Их вход в прежние каналы
+и головы сначала закрыт нулевыми коэффициентами. В новых блоках вторая
+свёртка обнуляется, первая остаётся обучаемой со случайными весами.
+Обе головы переносятся с учётом смещений групп признаков Policy.
+При изменении формы AdamW запускается заново. При прежней форме
+--continue-checkpoint сохраняет состояние оптимизатора. Сравнение выходов
+до первого шага обучения допускает погрешность FP32. Рост силы проверяется
+отдельным матчем. Для проверки конкретного файла используйте
+nn_python_smoke /data/auto33/v000005/model.rdnn в контейнере с AZ_TORCH_DEVICE=cuda.
+
+## Аудит нейросети и тест P100
 
 | Блоки × каналы | Параметры | Вход Policy |
 |---|---:|---:|
@@ -31,11 +64,11 @@ c3 с двумя взятиями по три фигуры до e1, поворо
 Это изолирует влияние размера остаточной сети. Достаточность усреднения
 для тактических позиций пока не установлена.
 
-После сборки образа 0.32 из раздела запуска на P100
+После сборки образа 0.33 из раздела запуска на P100
 
 ```bash
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.32 \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.33 \
   python python/architecture_bench.py /data/replay/run_gen001 \
   --batch 256 --warmup 5 --steps 50 | tee "$HOME/az-arch-256.jsonl"
 ```
@@ -50,7 +83,7 @@ inference включает WDL и логиты ходов, training — обе �
 ## 0.31 — проверка поиска и целей обучения
 
 Сверка с [Silver et al., Configuration, стр. 19](https://storage.googleapis.com/deepmind-media/DeepMind.com/Blog/alphazero-shedding-new-light-on-chess-shogi-and-go/alphazero_preprint.pdf).
-Автоцикл начинает отдельную серию auto31. Данные v2 и gen001 остаются входом.
+Автоцикл начинает отдельную серию auto33. Данные v2 и gen001 остаются входом.
 Не продолжайте прерванный запуск 0.30 с новым исполняемым файлом.
 
 * В src/mcts.rs выбор максимизирует Q + 1.5 P sqrt(N + 1)/(1 + n).
@@ -90,11 +123,11 @@ python3 python/benchmark.py "$CORPUS" "$MODEL" --compare-batches --sims 800 --li
 ## История обучения и силы
 
 Производственный старт с v2 и gen001. Старые каталоги
-автоцикла не импортируются. Сводка auto31/progress.json обновляется атомарно
+автоцикла не импортируются. Сводка auto33/progress.json обновляется атомарно
 после поколения и турнира. Просмотр на сервере без PyTorch из корня проекта
 
 ```bash
-python3 python/progress.py "$HOME/az-training/auto31"
+python3 python/progress.py "$HOME/az-training/auto33"
 ```
 
 На каждом турнире кандидат играет с чемпионом и с родителем на одинаковых
@@ -197,15 +230,15 @@ replay/run_gen001 в том же корне. Сохраните резервну
 тестовой директории. Старая сессия auto/ не импортируется.
 
 ```bash
-sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.32 .
-sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.32
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.33 .
+sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.33
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data" draughts-selfplay:0.32 \
+  -v "$HOME/az-training:/data" draughts-selfplay:0.33 \
   python -u python/auto_train.py /data --until 3
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.32 \
-  nn_match /data/auto31/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.33 \
+  nn_match /data/auto33/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 
 Первый build загружает PyTorch cu126, локальная v0.20 не нужна.
@@ -224,7 +257,7 @@ sudo journalctl -fu az-training.service
 Служба рассчитана на /home/go_0dboy/az-training и /mnt/ai-models.
 Цель v12, турниры v7 и v12 по 100 пар. Запуск до той же версии идемпотентен.
 Для изменения цели обновите --until в службе и перезагрузите конфигурацию.
-Состояние auto31/state.json, результаты auto31/vNNNNNN/{generation,arena}.json.
+Состояние auto33/state.json, результаты auto33/vNNNNNN/{generation,arena}.json.
 Сбой внутри блока повторяет до 250 попыток, прерванное обучение или матч
 повторяются целиком. Сбой арены блокирует цикл до успешного повтора.
 Минимум 90% публикаций в блоке. Порог свободного места 5 ГиБ до этапа,
