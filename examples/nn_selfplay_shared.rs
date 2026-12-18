@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use russian_draughts_engine::{
     load_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
     best_cpu_backend, DatasetMetadata, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode,
-    MctsScratch, Move, NoAdjudicator, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
+    MctsScratch, Move, mcts::NeuralLeafCutoff, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
     SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayStopReason, TrainingSample, TtBucket, Wdl,
     DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH, NN_WEIGHT_COUNT,
     SharedInferenceConfig, SharedInferenceHub, SharedInferenceClient, SHARED_MAX_CLIENTS,
@@ -173,6 +173,7 @@ struct WorkerSummary {
     draws: u32,
     truncated: u32,
     adjudication: u32,
+    leaf_cutoffs: u64,
     errors: u32,
     samples: u64,
     policies: u64,
@@ -233,7 +234,7 @@ fn run_worker(
     let meta = format!(
         "format=2\nrun_id={run_id}\nworker_id={worker_id}\nmodel_family=0x{:016x}\nmodel_version={}\n\
          simulations_per_move={simulations}\nmax_plies={max_plies}\nbase_seed=0x{base_seed:016x}\n\
-         seed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
+         interior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
@@ -262,7 +263,7 @@ fn run_worker(
     ).expect("invalid workspace");
     let mut samples = vec![TrainingSample::EMPTY; max_plies as usize + 1];
     let mut policies = vec![PolicyTarget::EMPTY; (max_plies as usize + 1) * DEFAULT_MOVE_BUFFER_CAPACITY];
-    let mut adjudicator = NoAdjudicator;
+    let mut adjudicator = NeuralLeafCutoff::default();
     let mut summary = WorkerSummary::default();
 
     for game_id in game_ids {
@@ -353,7 +354,27 @@ fn run_worker(
             }
         }
     }
+    summary.leaf_cutoffs = adjudicator.cutoffs;
     summary
+}
+
+fn parse_selected_ids(raw: &str, games: u32) -> Result<Vec<u64>, &'static str> {
+    let mut ids = raw.split(',').map(|item| item.trim().parse::<u64>())
+        .collect::<Result<Vec<_>, _>>().map_err(|_| "invalid AZ_GAME_IDS")?;
+    ids.sort_unstable();
+    if ids.windows(2).any(|w| w[0] == w[1]) { return Err("duplicate game ID"); }
+    if ids.len() != games as usize || ids.last() == Some(&u64::MAX) {
+        return Err("AZ_GAME_IDS must contain exactly games distinct IDs below u64::MAX");
+    }
+    Ok(ids)
+}
+
+#[test]
+fn diagnostic_ids_are_unique_and_complete() {
+    assert_eq!(parse_selected_ids("92,26,59", 3).unwrap(), vec![26,59,92]);
+    assert!(parse_selected_ids("1,1", 2).is_err());
+    assert!(parse_selected_ids("2,", 2).is_err());
+    assert!(parse_selected_ids("1,2", 3).is_err());
 }
 
 fn main() {
@@ -403,11 +424,21 @@ fn main() {
     }
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
-    create_dir_all(&run_dir).expect("cannot create replay run directory");
-    let first_game_id = next_run_game_id(&run_dir);
     let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
-    for offset in 0..games as u64 {
-        worker_games[offset as usize % workers].push(first_game_id + offset);
+    if let Some(raw) = std::env::var_os("AZ_GAME_IDS") {
+        let ids = parse_selected_ids(raw.to_str().expect("invalid ID encoding"), games)
+            .expect("bad diagnostic game list");
+        create_dir_all(&replay_root).expect("cannot create diagnostic root");
+        std::fs::create_dir(&run_dir).expect("diagnostic run requires a new run ID");
+        for (offset, id) in ids.into_iter().enumerate() {
+            worker_games[offset % workers].push(id);
+        }
+    } else {
+        create_dir_all(&run_dir).expect("cannot create replay run directory");
+        let first_game_id = next_run_game_id(&run_dir);
+        for offset in 0..games as u64 {
+            worker_games[offset as usize % workers].push(first_game_id + offset);
+        }
     }
 
     let started = Instant::now();
@@ -437,6 +468,7 @@ fn main() {
         total.black_wins += s.black_wins;
         total.draws += s.draws;
         total.truncated += s.truncated;
+        total.leaf_cutoffs += s.leaf_cutoffs;
         total.adjudication += s.adjudication;
         total.errors += s.errors;
         total.samples += s.samples;
@@ -503,6 +535,7 @@ fn main() {
     println!("  Опубликовано файлов .rdz       : {} ({published_rate:.1}%)", total.published_shards);
     println!("  Остановлено по лимиту          : {}", total.truncated);
     println!("  Требуют внешнего решения исхода: {}", total.adjudication);
+    println!("  Оценок спорных ветвей сетью    : {}", total.leaf_cutoffs);
     println!("  Ошибки                         : {}", total.errors);
 
     println!();
@@ -572,8 +605,8 @@ fn main() {
     }
     println!("  Средняя загрузка пакета NN: {batch_fill:.1}%.");
 
-    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{}}}",
-        total.published_shards, total.errors, total.truncated, total.adjudication);
+    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{}}}",
+        total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs);
     if total.errors > 0 || total.published_shards == 0 {
         std::process::exit(1);
     }
