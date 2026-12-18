@@ -296,11 +296,16 @@ pub enum EvaluationError {
 pub struct CacheEpoch {
     pub family: u64,
     pub version: u64,
+    pub weights_crc32: u32,
 }
 
 impl CacheEpoch {
     pub const fn new(family: u64, version: u64) -> Self {
-        Self { family, version }
+        Self { family, version, weights_crc32: 0 }
+    }
+
+    pub const fn for_weights(family: u64, version: u64, weights_crc32: u32) -> Self {
+        Self { family, version, weights_crc32 }
     }
 }
 

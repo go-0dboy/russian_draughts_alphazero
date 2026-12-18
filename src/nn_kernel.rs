@@ -219,7 +219,7 @@ impl<'a> CpuNetwork<'a> {
             detect_paired_output_trunk(model_weights, &identity_residual_blocks);
         Ok(Self {
             weights: model_weights,
-            epoch: CacheEpoch::new(header.model_family, header.model_version),
+            epoch: CacheEpoch::for_weights(header.model_family, header.model_version, header.weights_crc32),
             backend,
             identity_residual_blocks,
             paired_output_compression_available,

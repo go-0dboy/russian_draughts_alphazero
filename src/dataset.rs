@@ -425,6 +425,36 @@ fn take_u64(bytes: &[u8], at: usize) -> u64 {
     ])
 }
 
+/// Additional contract for a shard containing one complete game. The generic
+/// dataset reader also supports independent samples; callers importing replay
+/// must use this check after read_dataset has verified each move.
+pub fn validate_game_trajectory(samples: &[TrainingSample]) -> Result<(), DatasetError> {
+    if samples.is_empty() || samples.iter().any(|s| !(-1..=1).contains(&s.value)
+        || s.state.history_len == 0 || s.state.history_len as usize > NETWORK_HISTORY) {
+        return Err(DatasetError::InvalidSample);
+    }
+    for pair in samples.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.selected == Move::EMPTY || a.value != -b.value
+            || PositionKey::from_position(crate::apply_move(a.state.position(), a.selected))
+                != b.state.history[0] {
+            return Err(DatasetError::InvalidSample);
+        }
+        let history = (a.state.history_len as usize).min(NETWORK_HISTORY - 1);
+        if b.state.history_len as usize != history + 1
+            || a.state.history[..history] != b.state.history[1..history + 1] {
+            return Err(DatasetError::InvalidSample);
+        }
+    }
+    if let Some(last) = samples.last() {
+        if last.selected == Move::EMPTY && last.value != 0 {
+            return Err(DatasetError::InvalidSample);
+        }
+    }
+    Ok(())
+}
+
+
 fn parse_header(bytes: &[u8; DATASET_HEADER_SIZE as usize]) -> Result<DatasetHeader, DatasetError> {
     if &bytes[0..8] != DATASET_MAGIC.as_slice() {
         return Err(DatasetError::InvalidMagic);

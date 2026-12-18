@@ -1,11 +1,25 @@
-# Русские шашки AlphaZero 0.34.0
+# Русские шашки AlphaZero 0.35.0
 
-[Ревью 0.34 и план испытаний](REVIEW-0.34.md) · [Запуск на P100](#первый-запуск-на-p100)
+[План разработки](PLAN.md) · [Ревью 0.34](REVIEW-0.34.md) · [Запуск на P100](#первый-запуск-на-p100)
 
-Изменилось разбиение партий, поэтому новая серия использует auto34.
-Родитель — сохранённая v2. Автоцикл проверяет исходный gen001, исключает
-из валидации уже известные партии и сверяет SHA-256 блоков при восстановлении.
-Ранние каталоги auto* не изменяются. Служба по умолчанию сохраняет 6×64.
+0.35 — исправления корректности и надёжности по ревью. Состояние новой
+серии auto35 включает SHA-256 checkpoint, в отличие от auto34. Исходные
+v2 и gen001 сохраняются без изменения. Полная легальность и последовательность
+RDZ проверяются Rust-инструментом rdz_validate; ручной запуск train.py вне
+Docker требует `cargo build --release --example rdz_validate`.
+Таймаут подключения и каждого обмена Torch — 120 секунд
+(`AZ_TORCH_TIMEOUT_SECS`, 1–300), ожидание клиента — 600 секунд,
+этап автоцикла — 14400 секунд (`--stage-timeout-seconds`).
+Прямую самоигру 0.35 запускайте с новым run ID; блокировка
+предотвращает конкурентные записи, stale lock-файл удалять не нужно.
+Continue использует CLI LR/decay, resume требует исходных значений.
+Сеть и настройки AlphaZero пока не изменены.
+
+Перед long-run выполните `bash deploy.sh check`, затем
+`bash bench_p100.sh 0.35` для измерения работы P100. Для сравнения
+с предыдущей версией можно указать `0.34`, если образ уже собран.
+Логи и игры находятся отдельно в ~/az-bench, не подключаются к replay.
+Смотрите критерии перехода в PLAN.md.
 
 ## Выбор сети и перенос весов
 
@@ -17,14 +31,14 @@ SIMD. Все три размера доступны в самоигре, обу�
 Сохранено чтение RDNN 1 для исходной сети и уже обученной v2 размером 6×64.
 Номер поколения независим от версии формата.
 
-По умолчанию auto_train.py наследует размер родителя. Новая серия auto34
+По умолчанию auto_train.py наследует размер родителя. Новая серия auto35
 стартует с v2 и gen001. Для эксперимента можно при первом запуске задать
 план роста. Пример после сборки образа, с отдельной копией входных данных
 в ~/az-growth и без параллельного запуска службы на том же каталоге
 
 ```bash
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-growth:/data" draughts-selfplay:0.34 \
+  -v "$HOME/az-growth:/data" draughts-selfplay:0.35 \
   python -u python/auto_train.py /data --until 12 \
   --grow-at 5=10x128 --grow-at 10=15x128
 ```
@@ -43,7 +57,7 @@ sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
 --continue-checkpoint сохраняет состояние оптимизатора. Сравнение выходов
 до первого шага обучения допускает погрешность FP32. Рост силы проверяется
 отдельным матчем. Для проверки конкретного файла используйте
-nn_python_smoke /data/auto34/v000005/model.rdnn в контейнере с AZ_TORCH_DEVICE=cuda.
+nn_python_smoke /data/auto35/v000005/model.rdnn в контейнере с AZ_TORCH_DEVICE=cuda.
 
 ## Аудит нейросети и тест P100
 
@@ -75,7 +89,7 @@ c3 с двумя взятиями по три фигуры до e1, поворо
 
 ```bash
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.34 \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.35 \
   python python/architecture_bench.py /data/replay/run_gen001 \
   --batch 256 --warmup 5 --steps 50 | tee "$HOME/az-arch-256.jsonl"
 ```
@@ -90,7 +104,7 @@ inference включает WDL и логиты ходов, training — обе �
 ## 0.31 — проверка поиска и целей обучения
 
 Сверка с [Silver et al., Configuration, стр. 19](https://storage.googleapis.com/deepmind-media/DeepMind.com/Blog/alphazero-shedding-new-light-on-chess-shogi-and-go/alphazero_preprint.pdf).
-Автоцикл начинает отдельную серию auto34. Данные v2 и gen001 остаются входом.
+Автоцикл начинает отдельную серию auto35. Данные v2 и gen001 остаются входом.
 Не продолжайте прерванный запуск 0.30 с новым исполняемым файлом.
 
 * В src/mcts.rs выбор максимизирует Q + 1.5 P sqrt(N + 1)/(1 + n).
@@ -130,11 +144,11 @@ python3 python/benchmark.py "$CORPUS" "$MODEL" --compare-batches --sims 800 --li
 ## История обучения и силы
 
 Производственный старт с v2 и gen001. Старые каталоги
-автоцикла не импортируются. Сводка auto34/progress.json обновляется атомарно
+автоцикла не импортируются. Сводка auto35/progress.json обновляется атомарно
 после поколения и турнира. Просмотр на сервере без PyTorch из корня проекта
 
 ```bash
-python3 python/progress.py "$HOME/az-training/auto34"
+python3 python/progress.py "$HOME/az-training/auto35"
 ```
 
 На каждом турнире кандидат играет с чемпионом и с родителем на одинаковых
@@ -241,8 +255,8 @@ bash deploy.sh check
 bash deploy.sh run
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.34 \
-  nn_match /data/auto34/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.35 \
+  nn_match /data/auto35/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 
 Запускайте скрипт от своего пользователя. Он сам вызывает sudo для Docker и systemd.
@@ -264,7 +278,7 @@ sudo journalctl -fu az-training.service
 Служба рассчитана на /home/go_0dboy/az-training и /mnt/ai-models.
 Цель v12, турниры v7 и v12 по 100 пар. Запуск до той же версии идемпотентен.
 Для изменения цели обновите --until в службе и перезагрузите конфигурацию.
-Состояние auto34/state.json, результаты auto34/vNNNNNN/{generation,arena}.json.
+Состояние auto35/state.json, результаты auto35/vNNNNNN/{generation,arena}.json.
 Сбой внутри блока повторяет до 250 попыток, прерванное обучение или матч
 повторяются целиком. Сбой арены блокирует цикл до успешного повтора.
 Минимум 90% публикаций в блоке. Порог свободного места 5 ГиБ до этапа,

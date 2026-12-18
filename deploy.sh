@@ -9,7 +9,7 @@ case "$mode" in
 esac
 if [[ $EUID == 0 ]]; then echo "Запустите без sudo от владельца данных" >&2; exit 2; fi
 data="$HOME/az-training"
-image=draughts-selfplay:0.34
+image=draughts-selfplay:0.35
 if [[ "$mode" == install && "$data" != /home/go_0dboy/az-training ]]; then
   echo "Служба настроена на /home/go_0dboy/az-training" >&2
   exit 2

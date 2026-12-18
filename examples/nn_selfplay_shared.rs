@@ -1,4 +1,4 @@
-use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, rename, File, OpenOptions};
+use std::fs::{create_dir_all, read_dir, read_to_string, remove_file, hard_link, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -124,22 +124,17 @@ fn atomic_write_shard(
             .create_new(true)
             .open(&temp_path)
             .map_err(|e| format!("cannot create temp shard: {e}"))?;
+        russian_draughts_engine::dataset::validate_game_trajectory(samples)
+            .map_err(|e| format!("invalid completed game: {e:?}"))?;
         let header = write_dataset(&mut file, samples, policies, metadata)
             .map_err(|e| format!("dataset validation/write failed: {e:?}"))?;
         file.sync_all().map_err(|e| format!("temp shard sync failed: {e}"))?;
-        // The shard is fully written and synced before it becomes visible.
-        // Each worker_id is a single-writer namespace; different workers publish
-        // into different directories. Re-check immediately before the atomic
-        // same-directory rename so resume can never replace an existing shard.
-        if final_path.exists() {
-            return Err(format!("refusing to overwrite existing shard {}", final_path.display()));
-        }
-        rename(&temp_path, &final_path)
+        // A same-directory hard link publishes without the rename-overwrite
+        // race, even if a non-cooperating process creates the destination.
+        hard_link(&temp_path, &final_path)
             .map_err(|e| format!("cannot atomically publish shard: {e}"))?;
-        // Best-effort directory sync makes the rename durable on Unix-like filesystems.
-        if let Ok(dir) = File::open(worker_dir) {
-            let _ = dir.sync_all();
-        }
+        let dir = File::open(worker_dir).map_err(|e| format!("open shard directory: {e}"))?;
+        dir.sync_all().map_err(|e| format!("sync shard directory: {e}"))?;
         Ok((final_path.clone(), header))
     })();
     let _ = remove_file(&temp_path);
@@ -385,6 +380,37 @@ fn diagnostic_ids_are_unique_and_complete() {
     assert!(parse_selected_ids("1,2", 3).is_err());
 }
 
+#[cfg(unix)]
+fn lock_run(run_dir: &Path) -> io::Result<File> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" { fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int; }
+    let file = OpenOptions::new().read(true).write(true).create(true).open(run_dir.join(".run.lock"))?;
+    // SAFETY: fd belongs to a live File; Unix flock does not retain pointers.
+    // LOCK_EX | LOCK_NB. The kernel releases this lock when the File is closed,
+    // including process termination. Never unlink the lock file.
+    if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn lock_run(_: &Path) -> io::Result<File> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "shared self-play requires Unix run locking"))
+}
+
+#[cfg(unix)]
+#[test]
+fn same_run_rejects_second_writer() {
+    let dir = std::env::temp_dir().join(format!("az-run-lock-{}", default_run_id()));
+    create_dir_all(&dir).unwrap();
+    let first = lock_run(&dir).unwrap();
+    assert!(lock_run(&dir).is_err());
+    drop(first);
+    drop(lock_run(&dir).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn main() {
     if std::env::args().count() > 11 {
         panic!("лишние аргументы: в v0.19.1 повторное использование MCTS-дерева удалено; последний аргумент — coalesce_micros");
@@ -415,7 +441,7 @@ fn main() {
     if python_device.is_some() { assert_eq!(services, 1, "Torch uses one inference service"); }
     let inference = if let Some(ref device) = python_device {
         format!("torch_{device}_batch{backend_batch}_coalesce{coalesce_micros}_crc{:08x}", header.weights_crc32)
-    } else { "shared_cpu".to_string() };
+    } else { format!("shared_cpu_{}_coalesce{coalesce_micros}_crc{:08x}", backend.name(), header.weights_crc32) };
     let mut hubs = Vec::with_capacity(services);
     for _ in 0..services {
         let hub = if let Some(ref device) = python_device {
@@ -433,17 +459,31 @@ fn main() {
     drop(weights);
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
-    let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
-    if let Some(raw) = std::env::var_os("AZ_GAME_IDS") {
-        let ids = parse_selected_ids(raw.to_str().expect("invalid ID encoding"), games)
-            .expect("bad diagnostic game list");
+    let diagnostic = std::env::var_os("AZ_GAME_IDS");
+    if diagnostic.is_some() {
         create_dir_all(&replay_root).expect("cannot create diagnostic root");
         std::fs::create_dir(&run_dir).expect("diagnostic run requires a new run ID");
+    } else {
+        create_dir_all(&run_dir).expect("cannot create replay run directory");
+    }
+    let _run_lock = lock_run(&run_dir).expect("another process owns this replay run (or filesystem does not support flock)");
+    if !run_dir.join("run.meta").exists() && next_run_game_id(&run_dir) > 0 {
+        panic!("existing replay run has no run.meta; use a new run ID");
+    }
+    let temperature = std::env::var("AZ_TEMPERATURE_PLIES")
+        .map(|s| s.parse::<u16>().expect("invalid AZ_TEMPERATURE_PLIES"))
+        .unwrap_or(SelfPlayConfig::default().temperature_plies);
+    let meta = format!("engine={}\nrun_id={run_id}\nfamily={:016x}\nversion={}\ncrc={:08x}\nseed={base_seed}\nsims={simulations}\nmax_plies={max_plies}\nworkers={workers}\nservices={services}\ntemperature_plies={temperature}\ninference={inference}\n",
+        russian_draughts_engine::ENGINE_VERSION, header.model_family, header.model_version, header.weights_crc32);
+    ensure_worker_meta(&run_dir.join("run.meta"), &meta).expect("cannot create/validate run.meta");
+    let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
+    if let Some(raw) = diagnostic {
+        let ids = parse_selected_ids(raw.to_str().expect("invalid ID encoding"), games)
+            .expect("bad diagnostic game list");
         for (offset, id) in ids.into_iter().enumerate() {
             worker_games[offset % workers].push(id);
         }
     } else {
-        create_dir_all(&run_dir).expect("cannot create replay run directory");
         let first_game_id = next_run_game_id(&run_dir);
         for offset in 0..games as u64 {
             worker_games[offset as usize % workers].push(first_game_id + offset);

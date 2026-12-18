@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from durable_io import atomic_write
 
 from model import (
     CHANNELS, INPUT_PLANES, POLICY_FEATURES, POLICY_HIDDEN, RESIDUAL_BLOCKS,
@@ -130,7 +131,7 @@ def export_rdnn(model: RussianDraughtsNet, path: str | Path, model_version: int,
     struct.pack_into("<I", header, 28, weights.size)
     struct.pack_into("<QQ", header, 32, model_family, model_version)
     struct.pack_into("<IIII", header, 48, crc, INPUT_SCHEMA, MOVE_LAYOUT, 0)
-    path.write_bytes(header + payload)
+    atomic_write(path, lambda tmp: tmp.write_bytes(header + payload))
     return ModelMetadata(model_family, model_version, int(weights.size), crc)
 
 def network_for_file(path):
