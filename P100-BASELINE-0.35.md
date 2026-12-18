@@ -560,3 +560,35 @@ bash bench_precision.sh
 
 Reuse draughts-selfplay:0.35, read-only replay/model/python overlay;
 summary.json в ~/az-bench. Ни checkpoint, ни .rdnn не публикуются.
+
+### Результаты 2.6a (18.12.2026)
+
+3 matched seeds, 6144 sampled positions, 92160 timed inference and
+49152 timed training samples per mode. All numeric guards passed,
+indices hashes matched, all 984 games legal. CUDA 12.6 / Torch 2.7.1.
+Same frozen candidate_v2 and gen001 hashes as 2.5a.
+
+| Mode | Resident inference/s | Resident train/s | Peak allocated train MiB |
+|---|---:|---:|---:|
+| fp32-nchw | 83411.203 | 11851.341 | 136.091 |
+| fp32-nhwc | 43424.037 | 11914.793 | 187.850 |
+| amp-nchw | 66476.114 | 10719.004 | 98.509 |
+| amp-nhwc | 79587.988 | 10207.618 | 98.509 |
+
+AMP max WDL error 0.0004855, policy 0.000213, max relative
+initial gradient L2 0.003692, no clear top1 flips out of 754
+(clear reference margin >=0.02); total top1 flips 21 (AMP NCHW)
+and 18 (AMP NHWC), FP32 NHWC 1. All training modes finite,
+loss scale remained 1024 for AMP. No evidence that small numerical
+error implies equivalent playing strength. FP32 NHWC inference -47.94%,
+training +0.54%; AMP NCHW inference -20.30%/training -9.55%;
+AMP NHWC inference -4.58%/training -13.87%. FP16 memory saving
+~37.6 MiB in training is not a constraint on P100 16GB.
+
+Decision: keep FP32 NCHW (unchanged production). Do not spend full
+MCTS benchmark on slower modes for 6x64; rerun screening with larger
+selected architectures/other GPU later. cuDNN autotune is a separate
+unmeasured factor; variable batch shapes in self-play require caution.
+Close 2.6a; merge benchmark and recorded results, not any precision
+changes. Next: architecture screen using same game-level replay split,
+equal sample budgets and fresh initialization over multiple seeds.

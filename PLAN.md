@@ -232,6 +232,13 @@ loss abs <=0.01, finite outputs/weights, no skipped updates.
 Вычисления FP32 для normalization/loss. CPU FP32 CI smoke,
 CUDA/AMP проверка на P100. После выигрыша — actual self-play
 matched seeds и проверка силы, отдельно проверка training.
-Production precision остаётся FP32. На сервере сохранять исходные модели
+2.6a завершён: FP32/NCHW 83411 resident NN/s и 11851 train/s;
+FP32/NHWC 43424/11915; AMP/NCHW 66476/10719; AMP/NHWC 79588/10208.
+Все numerical guards прошли, но выигрыша в скорости нет. Оставляем
+FP32/NCHW, FP16 повторно проверим на выбранных более крупных сетях.
+Не расходовать MCTS прогоны на замедлившиеся варианты.
+Далее: 4.1 архитектурный screening, одинаковый replay split и бюджет,
+свежая инициализация, три seeds, held-out metrics и resident throughput.
+На сервере сохранять исходные модели
 и replay read-only для всех benchmarks. Production deploy только после
 проверок: `bash deploy.sh check`, затем `bash deploy.sh run` (v3).
