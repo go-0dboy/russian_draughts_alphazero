@@ -693,6 +693,7 @@ const fn is_promotion_square(side: Side, sq: u8) -> bool {
 }
 
 pub mod game;
+pub mod endgame;
 pub use game::{AutomaticDrawReason, DrawClaim, EndgameAdjudication, Game, GameHistory, GameResult, GameStatus, GameUndo, PositionKey, RuleCounters, SearchKey, MAX_GAME_PLIES};
 pub use hash::ZobristHash;
 pub use tt::{EvalBucket, EvaluationCache, EvaluationPayload, InsertResult, PolicyArena, PolicyArenaError, TranspositionTable, TtBucket, TtEntry, TT_WAYS, INVALID_NODE_ID, INVALID_POLICY_SLOT, MAX_POLICY_VALUES};

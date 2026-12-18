@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use russian_draughts_engine::{
     load_model, run_self_play_batched, write_dataset, BatchEvaluationRequest, BatchSearchWorkspace,
     best_cpu_backend, DatasetMetadata, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode,
-    MctsScratch, Move, mcts::NeuralLeafCutoff, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
+    MctsScratch, Move, endgame::RoadArbiter, PendingEvaluation, PolicyTarget, SearchError, SelfPlayBuffer,
     SelfPlayConfig, SelfPlayError, SelfPlayOutcome, SelfPlayStopReason, TrainingSample, TtBucket, Wdl,
     DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE, MAX_SEARCH_DEPTH, NN_CPU_BATCH, NN_WEIGHT_COUNT,
     SharedInferenceConfig, SharedInferenceHub, SharedInferenceClient, SHARED_MAX_CLIENTS,
@@ -174,6 +174,8 @@ struct WorkerSummary {
     truncated: u32,
     adjudication: u32,
     leaf_cutoffs: u64,
+    proved: u64,
+    proof_nodes: u64,
     errors: u32,
     samples: u64,
     policies: u64,
@@ -234,7 +236,7 @@ fn run_worker(
     let meta = format!(
         "format=2\nrun_id={run_id}\nworker_id={worker_id}\nmodel_family=0x{:016x}\nmodel_version={}\n\
          simulations_per_move={simulations}\nmax_plies={max_plies}\nbase_seed=0x{base_seed:016x}\n\
-         interior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
+         root_proof=road_v1\ninterior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
@@ -263,7 +265,7 @@ fn run_worker(
     ).expect("invalid workspace");
     let mut samples = vec![TrainingSample::EMPTY; max_plies as usize + 1];
     let mut policies = vec![PolicyTarget::EMPTY; (max_plies as usize + 1) * DEFAULT_MOVE_BUFFER_CAPACITY];
-    let mut adjudicator = NeuralLeafCutoff::default();
+    let mut adjudicator = RoadArbiter::default();
     let mut summary = WorkerSummary::default();
 
     for game_id in game_ids {
@@ -354,6 +356,8 @@ fn run_worker(
             }
         }
     }
+    summary.proved = adjudicator.proved;
+    summary.proof_nodes = adjudicator.nodes;
     summary.leaf_cutoffs = adjudicator.cutoffs;
     summary
 }
@@ -468,6 +472,8 @@ fn main() {
         total.black_wins += s.black_wins;
         total.draws += s.draws;
         total.truncated += s.truncated;
+        total.proved += s.proved;
+        total.proof_nodes += s.proof_nodes;
         total.leaf_cutoffs += s.leaf_cutoffs;
         total.adjudication += s.adjudication;
         total.errors += s.errors;
@@ -535,6 +541,7 @@ fn main() {
     println!("  Опубликовано файлов .rdz       : {} ({published_rate:.1}%)", total.published_shards);
     println!("  Остановлено по лимиту          : {}", total.truncated);
     println!("  Требуют внешнего решения исхода: {}", total.adjudication);
+    println!("  Доказано исходов / узлов поиска: {} / {}", total.proved, total.proof_nodes);
     println!("  Оценок спорных ветвей сетью    : {}", total.leaf_cutoffs);
     println!("  Ошибки                         : {}", total.errors);
 
@@ -605,8 +612,8 @@ fn main() {
     }
     println!("  Средняя загрузка пакета NN: {batch_fill:.1}%.");
 
-    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{}}}",
-        total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs);
+    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{},\"proved\":{},\"proof_nodes\":{}}}",
+        total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs, total.proved, total.proof_nodes);
     if total.errors > 0 || total.published_shards == 0 {
         std::process::exit(1);
     }

@@ -6,7 +6,7 @@ use std::time::Instant;
 use russian_draughts_engine::{
     best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchSearchWorkspace,
     CpuNetwork, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode, MctsScratch,
-    BatchEvaluator, SharedInferenceHub, SharedInferenceConfig, ModelHeader, Move, mcts::NeuralLeafCutoff, PendingEvaluation, SearchDecision, SearchError,
+    BatchEvaluator, SharedInferenceHub, SharedInferenceConfig, ModelHeader, Move, endgame::RoadArbiter, PendingEvaluation, SearchDecision, SearchError,
     SearchOutcome, Side, TtBucket, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE,
     MAX_GAME_PLIES, MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
 };
@@ -180,7 +180,7 @@ fn run_pair_worker<E: BatchEvaluator>(
         &mut path_edges,
     )
     .expect("invalid workspace");
-    let mut adjudicator = NeuralLeafCutoff::default();
+    let mut adjudicator = RoadArbiter::default();
     let mut results = Vec::new();
 
     loop {

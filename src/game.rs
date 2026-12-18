@@ -787,3 +787,39 @@ mod adjudication_tests {
         assert_eq!(policy.cutoffs, count);
     }
 }
+
+#[cfg(test)]
+mod road_proof_tests {
+    use super::*;
+    use crate::{Adjudicator, SearchOutcome, endgame::RoadArbiter};
+    const ROAD: EndgameAdjudication = EndgameAdjudication::LoneKingOnBigRoadFiveMoveRule;
+
+    #[test]
+    fn lone_king_can_win_by_multiple_capture() {
+        // d4:f2:h4:f6 over e3, g3, g5.
+        let mut game = Game::new(Position {
+            white: (1<<10)|(1<<11)|(1<<19), black: 1<<13, kings: 1<<13,
+            side_to_move: Side::Black,
+        });
+        game.counters.big_road_chase_moves = 5;
+        let before = game.search_key();
+        assert_eq!(game.status(), GameStatus::NeedsAdjudication(ROAD));
+        let mut arbiter = RoadArbiter::default();
+        assert_eq!(arbiter.adjudicate(&game, ROAD), Some(SearchOutcome::Win));
+        assert!(arbiter.nodes < 20);
+        assert_eq!(arbiter.proved, 1);
+        assert_eq!(game.search_key(), before);
+    }
+
+    #[test]
+    fn all_quiet_king_replies_reach_automatic_draw() {
+        let mut game = Game::new(Position {
+            white: 0b1110, black: 1<<31, kings: (1<<31)|0b1110,
+            side_to_move: Side::Black,
+        });
+        game.counters.big_road_chase_moves = 5;
+        game.counters.king_only_plies = 14;
+        assert_eq!(game.status(), GameStatus::NeedsAdjudication(ROAD));
+        assert_eq!(RoadArbiter::default().adjudicate(&game, ROAD), Some(SearchOutcome::Draw));
+    }
+}
