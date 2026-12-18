@@ -202,3 +202,31 @@ if engine.is_file():
         assert state.read_bytes() == saved
         assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
         print("automatic training v1 -> v2 -> v3 and restart OK")
+
+        # Use distinct real trained weights for both colours in a paired arena.
+        repo = engine.parents[3]
+        subprocess.run(["cargo", "build", "--release", "--example", "nn_match"],
+                       cwd=repo, check=True)
+        arena = engine.with_name("nn_match")
+        a = root / "auto-test/v000003/model.rdnn"
+        b = root / "auto-test/v000002/model.rdnn"
+        def match(first, second, torch_backend):
+            arena_env = env.copy()
+            arena_env.pop("AZ_TORCH_DEVICE", None)
+            if torch_backend:
+                arena_env.update(AZ_TORCH_DEVICE="cpu", AZ_TORCH_BATCH="16")
+            log = subprocess.check_output([arena, first, second, "8", "2", "4", "20261220", "2"],
+                                          env=arena_env, cwd=repo, text=True, timeout=180)
+            result = json.loads(log.splitlines()[-1])
+            print("arena smoke", result)
+            assert result["a_crc"] != result["b_crc"]
+            assert result["pairs"] == sum(result["pentanomial"]) == 2
+            assert result["wins"] + result["losses"] + result["draws"] == 4
+            assert result["aborted"] == 0
+            assert (result["backend"] == "torch-cpu") == torch_backend
+            return result
+        match(a, b, False)
+        forward = match(a, b, True)
+        reverse = match(b, a, True)
+        assert forward["a_crc"] == reverse["b_crc"]
+        assert forward["pentanomial"] == reverse["pentanomial"][::-1]

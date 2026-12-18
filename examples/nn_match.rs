@@ -6,7 +6,7 @@ use std::time::Instant;
 use russian_draughts_engine::{
     best_cpu_backend, generate_moves, load_model, BatchEvaluationRequest, BatchSearchWorkspace,
     CpuNetwork, EvalBucket, Game, MctsConfig, MctsEdge, MctsEngine, MctsNode, MctsScratch,
-    ModelHeader, Move, mcts::NeuralLeafCutoff, PendingEvaluation, SearchDecision, SearchError,
+    BatchEvaluator, SharedInferenceHub, SharedInferenceConfig, ModelHeader, Move, mcts::NeuralLeafCutoff, PendingEvaluation, SearchDecision, SearchError,
     SearchOutcome, Side, TtBucket, Wdl, DEFAULT_MOVE_BUFFER_CAPACITY, INVALID_EDGE, INVALID_NODE,
     MAX_GAME_PLIES, MAX_SEARCH_DEPTH, NN_WEIGHT_COUNT,
 };
@@ -117,23 +117,16 @@ fn map_terminal(outcome: SearchOutcome, side_to_move: Side, a_side: Side) -> Are
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_pair_worker(
+fn run_pair_worker<E: BatchEvaluator>(
     worker_id: usize,
     next_pair: &AtomicU32,
     game_pairs: u32,
-    aw: &[f32],
-    ah: ModelHeader,
-    bw: &[f32],
-    bh: ModelHeader,
+    mut a_eval: E,
+    mut b_eval: E,
     simulations: u32,
     opening_plies: usize,
     seed: u64,
 ) -> Vec<PairResult> {
-    // Every worker owns all mutable inference/search state. Model weights are
-    // immutable and therefore safely shared by reference between workers.
-    let mut a_eval = CpuNetwork::new(aw, ah).expect("cannot construct model A");
-    let mut b_eval = CpuNetwork::new(bw, bh).expect("cannot construct model B");
-
     let mut a_nodes = vec![MctsNode::EMPTY; 32768];
     let mut a_edges = vec![MctsEdge::EMPTY; 262144];
     let mut a_tt = vec![TtBucket::EMPTY; 16384];
@@ -329,6 +322,21 @@ fn main() {
     .expect("invalid model B");
 
     let started = Instant::now();
+    assert!(game_pairs > 0 && game_pairs <= u32::MAX / 2 && simulations >= 2);
+    let hubs = std::env::var("AZ_TORCH_DEVICE").ok().map(|device| {
+        assert!(matches!(device.as_str(), "cpu" | "cuda"));
+        let python = std::env::var("AZ_PYTHON").unwrap_or_else(|_| "python3".into());
+        let script = std::env::var("AZ_TORCH_SCRIPT").unwrap_or_else(|_| "python/inference_worker.py".into());
+        let batch = std::env::var("AZ_TORCH_BATCH").unwrap_or_else(|_| "128".into())
+            .parse::<usize>().expect("invalid AZ_TORCH_BATCH");
+        assert!(batch >= BATCH);
+        let spawn = |path: &str, header: ModelHeader| SharedInferenceHub::spawn_python(
+            &python, std::path::Path::new(&script), std::path::Path::new(path),
+            header, &device, pair_workers as usize, batch,
+            SharedInferenceConfig { coalesce_micros: 1000 },
+        ).expect("cannot start arena inference service");
+        (spawn(&a_path, ah), spawn(&b_path, bh))
+    });
     let next_pair = AtomicU32::new(0);
     let aw = aw.as_slice();
     let bw = bw.as_slice();
@@ -337,24 +345,25 @@ fn main() {
         let mut handles = Vec::with_capacity(pair_workers);
         for worker_id in 0..pair_workers {
             let next_pair = &next_pair;
+            let clients = hubs.as_ref().map(|(a,b)| (
+                a.client(worker_id as usize).expect("model A slot"),
+                b.client(worker_id as usize).expect("model B slot"),
+            ));
             let builder = thread::Builder::new()
                 .name(format!("arena-pair-{worker_id:02}"))
                 .stack_size(ARENA_THREAD_STACK_BYTES);
             handles.push(
                 builder
                     .spawn_scoped(scope, move || {
-                        run_pair_worker(
-                            worker_id,
-                            next_pair,
-                            game_pairs,
-                            aw,
-                            ah,
-                            bw,
-                            bh,
-                            simulations,
-                            opening_plies,
-                            seed,
-                        )
+                        if let Some((a, b)) = clients {
+                            run_pair_worker(worker_id, next_pair, game_pairs, a, b,
+                                simulations, opening_plies, seed)
+                        } else {
+                            let a = CpuNetwork::new(aw, ah).expect("cannot construct model A");
+                            let b = CpuNetwork::new(bw, bh).expect("cannot construct model B");
+                            run_pair_worker(worker_id, next_pair, game_pairs, a, b,
+                                simulations, opening_plies, seed)
+                        }
                     })
                     .expect("cannot spawn arena pair worker"),
             );
@@ -409,7 +418,14 @@ fn main() {
     }
 
     let checksum = result_checksum(&pair_results);
-    let backend = best_cpu_backend().name();
+    let backend = hubs.as_ref().map_or_else(|| best_cpu_backend().name(), |(a,_)| a.backend_name());
+    if let Some((a,b)) = &hubs {
+        for (name, hub) in [("A", a), ("B", b)] {
+            let stats = hub.stats();
+            println!("Сеть {name}: оценок {}, пакетов {}, средний пакет {:.2}",
+                stats.evaluations, stats.backend_batches, stats.average_batch());
+        }
+    }
     println!("Арена NN русских шашек v{}", russian_draughts_engine::ENGINE_VERSION);
     println!(
         "Модель A           : {a_path} (v{}, {backend})",
@@ -433,8 +449,12 @@ fn main() {
         let mean = pair_score_sum / n;
         println!("Парный счёт A       : {:.3}", mean);
     }
+    println!("Завершено пар      : {completed_pairs} из {game_pairs}");
     if completed_pairs == 0 {
         std::process::exit(1);
     }
     println!("Общее время        : {:.3} с", started.elapsed().as_secs_f64());
+    let score = pair_score_sum / completed_pairs as f64;
+    println!(r#"{{"backend":"{backend}","a_crc":"{:08x}","b_crc":"{:08x}","pairs":{completed_pairs},"requested_pairs":{game_pairs},"wins":{a_wins},"draws":{draws},"losses":{b_wins},"aborted":{aborted},"pentanomial":{pentanomial:?},"score":{score},"checksum":"{checksum:016x}"}}"#,
+        ah.weights_crc32, bh.weights_crc32);
 }

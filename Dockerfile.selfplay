@@ -3,11 +3,12 @@ WORKDIR /src
 COPY Cargo.toml .
 COPY src/ src/
 COPY examples/ examples/
-RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke
+RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke --example nn_match
 FROM draughts-p100:0.20
 WORKDIR /app
 COPY Cargo.toml .
 COPY python/ python/
 COPY --from=build /src/target/release/examples/nn_selfplay_shared /usr/local/bin/nn_selfplay_shared
 COPY --from=build /src/target/release/examples/nn_python_smoke /usr/local/bin/nn_python_smoke
+COPY --from=build /src/target/release/examples/nn_match /usr/local/bin/nn_match
 CMD ["nn_python_smoke"]
