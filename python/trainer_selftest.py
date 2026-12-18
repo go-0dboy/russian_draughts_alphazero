@@ -207,6 +207,9 @@ if engine.is_file():
         assert json.loads(saved)["latest"] == 3
         assert json.loads(saved)["config"]["temperature_plies"] == 20
         assert "temperature_plies=20" in next((root / "auto-test35").rglob("worker.meta")).read_text()
+        trained = torch.load(root/"auto-test35/v000003/train.best.pt", map_location="cpu", weights_only=False)
+        assert trained["replay_loader"]["codec"] == "vector" and trained["replay_loader"]["workers"] == 0
+        del trained
         budget = json.loads(saved)["budget"]
         assert budget["source"] == 2 and budget["fresh"] == budget["samples"] < budget["window"]
         assert budget["steps"] == math.ceil(budget["samples"]/256)
@@ -301,6 +304,51 @@ if engine.is_file():
         assert [(r["blocks"], r["channels"]) for r in rows] == [(6,64), (10,128), (15,128)]
         assert all(r["training"]["positions_sec"] > 0 and r["inference"]["positions_sec"] > 0 for r in rows)
         print("architecture sizes", [r["parameters"] for r in rows])
+
+        # Real immutable replay: identical sampled batch order and train-step
+        # inputs across scalar, vector, and worker-prefetch modes.
+        from types import SimpleNamespace
+        from bench_training import run, assert_batch_parity
+        from train import expand_inputs, shard_info
+        replay_info = shard_info(expand_inputs([str(root/"replay/run_gen001")]), 0, 0)
+        bench_args = SimpleNamespace(device="cpu", batch_size=2, model=b, steps=1, warmup=1)
+        bench_indices = [0, 1, 2, 3]
+        assert_batch_parity(replay_info, bench_indices, 2)
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            bench_rows = [run(bench_args, replay_info, bench_indices, codec, workers, 42)
+                          for codec, workers in (("scalar",0),("vector",0),("scalar",1),("vector",1))]
+        finally:
+            torch.set_num_threads(old_threads)
+        assert len({r["indices_sha256"] for r in bench_rows}) == 1
+        assert all(r["samples"] == 2 and r["samples_sec"] > 0 for r in bench_rows)
+        for key in ("value_loss", "policy_loss"):
+            assert all(math.isclose(r[key], bench_rows[0][key], abs_tol=1e-7, rel_tol=1e-7)
+                       for r in bench_rows), bench_rows
+        print("real replay training benchmark parity OK")
+
+        from train import make_dataset, make_loader
+        from itertools import islice
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        scalar_ds = make_dataset(replay_info, 32, batch_state=False)
+        vector_ds = make_dataset(replay_info, 32)
+        try:
+            scalar_batches = list(islice(make_loader(scalar_ds, 4, True, 123, 0), 2))
+            vector_batches = list(islice(make_loader(vector_ds, 4, True, 123, 1), 2))
+            for baseline, candidate in zip(scalar_batches, vector_batches):
+                for key in baseline:
+                    if isinstance(baseline[key], torch.Tensor):
+                        assert torch.equal(baseline[key], candidate[key]), key
+                    else:
+                        assert baseline[key] == candidate[key], key
+        finally:
+            scalar_ds.close()
+            vector_ds.close()
+            torch.set_num_threads(old_threads)
+        assert len(scalar_batches) == len(vector_batches) == 2
+        print("production replay loader order and tensor parity OK")
 
 from test_arena_control import test_control
 test_control()

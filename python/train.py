@@ -18,7 +18,7 @@ from torch.utils.data import DataLoader, RandomSampler
 from training_budget import plan
 
 from dataset_format import TrainingShard
-from torch_dataset import MixedReplayDataset, collate_training
+from torch_dataset import MixedReplayDataset, collate_training, collate_training_vector
 from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
 from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
@@ -113,13 +113,14 @@ def split_manifest(info):
     return tuple(identity_text(shard_identity(x)) for x in info)
 
 
-def make_dataset(info, max_open_shards):
+def make_dataset(info, max_open_shards, *, batch_state=True):
     entries = [(x[0], x[1]) for x in info]
     return MixedReplayDataset(
         entries,
         require_final_value=True,
         max_open_shards=max_open_shards,
         prevalidated=True,
+        batch_state=batch_state,
     )
 
 
@@ -137,7 +138,7 @@ def make_loader(ds, batch_size, shuffle, seed, num_workers=0, pin_memory=False, 
         batch_size=batch_size,
         sampler=sampler, shuffle=shuffle,
         generator=generator if shuffle or sampler is not None else None,
-        collate_fn=collate_training,
+        collate_fn=collate_training_vector if getattr(ds, "batch_state", False) else collate_training,
         num_workers=num_workers,
         pin_memory=pin_memory,
         persistent_workers=False,
@@ -329,12 +330,23 @@ def main():
     ap.add_argument("--val-fraction", type=float, default=0.10)
     ap.add_argument("--replay-window-shards", type=int, default=0)
     ap.add_argument("--min-source-version", type=int, default=0)
-    ap.add_argument("--num-workers", type=int, default=0)
+    ap.add_argument("--replay-codec", choices=["scalar", "vector"], default="vector")
+    ap.add_argument("--num-workers", type=int, default=None, help="DataLoader workers (default: CUDA 4, CPU 0)")
+    ap.add_argument("--torch-threads", type=int, default=None, help="main PyTorch CPU threads (default: CUDA 1, CPU unchanged)")
     ap.add_argument("--max-open-shards", type=int, default=32, help="mmap/FD LRU size per Dataset process")
     ap.add_argument("--best-checkpoint", help="best validation checkpoint; default: <checkpoint>.best.pt")
     ap.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
     ap.add_argument("--prior-games", type=Path, help="trajectory hashes excluded from validation")
     args = ap.parse_args()
+    cuda = str(args.device).startswith("cuda")
+    if args.num_workers is None:
+        args.num_workers = 4 if cuda else 0
+    if args.torch_threads is None and cuda:
+        args.torch_threads = 1
+    if args.num_workers < 0 or (args.torch_threads is not None and args.torch_threads <= 0):
+        ap.error("invalid DataLoader workers or PyTorch thread count")
+    if args.torch_threads is not None:
+        torch.set_num_threads(args.torch_threads)
 
     checkpoint_path = Path(args.checkpoint)
     best_checkpoint = Path(args.best_checkpoint) if args.best_checkpoint else checkpoint_path.with_name(
@@ -457,6 +469,9 @@ def main():
     print(f"source versions   : {versions}")
     print(f"replay mmap cache : {args.max_open_shards} shard(s)/dataset process")
     print(f"device            : {args.device}")
+    loader_config = dict(codec=args.replay_codec, workers=args.num_workers,
+                         torch_threads=torch.get_num_threads())
+    print("replay loader     :", loader_config)
 
     budget = None
     if args.replay_ratio is not None:
@@ -464,11 +479,11 @@ def main():
             raise ValueError("budgeted update requires a parent, one epoch and no --resume")
         budget = plan(train_info, parent_version, args.replay_ratio, args.batch_size)
         print("Бюджет обучения", budget, flush=True)
-    train_ds = make_dataset(train_info, args.max_open_shards)
+    train_ds = make_dataset(train_info, args.max_open_shards, batch_state=args.replay_codec == "vector")
     if len(train_ds) == 0:
         train_ds.close()
         raise RuntimeError("no completed samples available for training")
-    val_ds = make_dataset(val_info, args.max_open_shards) if val_info else None
+    val_ds = make_dataset(val_info, args.max_open_shards, batch_state=args.replay_codec == "vector") if val_info else None
     pin_memory = str(args.device).startswith("cuda")
 
     try:
@@ -583,6 +598,7 @@ def main():
             )
             common["architecture"] = architecture
             common["training_budget"] = budget
+            common["replay_loader"] = loader_config
             latest_obj = dict(common)
             latest_obj["checkpoint_kind"] = "latest"
             latest_obj["best_checkpoint"] = str(best_checkpoint)

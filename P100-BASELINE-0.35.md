@@ -444,3 +444,78 @@ Do not reduce node/edge/policy capacity from observed maxima alone:
 rare positions and larger simulation budgets can need more space.
 Next experiment: training loader/compute profiling, then measured
 replay optimization (2.5), not further storage tuning.
+
+## Эксперимент 2.5a: загрузка replay и обучение
+
+Профилируем фактические градиентные шаги FP32 на frozen candidate_v2,
+а не только inference. Используем существующий Rust legal validator,
+CRC/semantic preflight, стабильное game-level разделение 90/10,
+неизменяемый replay window. Для каждого seed один набор индексов без
+replacement, одинаковый во всех режимах, с одинаковой начальной
+моделью и свежим AdamW. No promotion/export/checkpoint.
+
+| Codec | DataLoader workers |
+|---|---:|
+| scalar reference | 0 |
+| vector batch planes | 0 |
+| scalar reference | 4 |
+| vector batch planes | 4 |
+
+Batch 256, warmup 4, timed 64, seeds 20261230–32. Векторный путь
+откладывает построение state до collate, восстанавливает все 41 planes
+через NumPy bit operations над batch; move decoder и ragged policy
+сохраняются. CPU synthetic exact parity включая градиенты,
+реальный replay smoke (все четыре режима) в CI; real data tensor
+parity первых двух batches каждого seed на сервере. Тренировка
+использует оригинальные loss/gradient clipping/optimizer/metrics;
+production train.py не переключён на новый путь.
+
+Отчёт: samples/s, wall seconds, loader wait, training step,
+startup/warmup, peak CUDA allocated/reserved, loss, хеш sampling order,
+model/replay identity. Стадии перекрываются при workers>0, поэтому
+loader wait не равен суммарному CPU времени декодирования. GPU floating
+point training может быть недетерминированным; exact parity проверяется
+на входных тензорах и CPU, а не бит-в-бит по итоговым CUDA весам.
+
+```bash
+AZ_BENCH_SEED=20261230 AZ_TRAIN_REPEATS=3 bash bench_training.sh
+```
+
+По умолчанию read-only ~/az-training/replay/run_gen001; при необходимости
+AZ_TRAIN_REPLAY указывает на другой завершённый **training** replay
+(не az-bench). Если train sample count недостаточен, снизить
+AZ_TRAIN_STEPS. Образ draughts-selfplay:0.35 переиспользуется,
+новые Python modules монтируются read-only; GPU monitor и summary
+лежат исключительно в ~/az-bench. Никакая модель не публикуется.
+
+### Результаты 2.5a (18.12.2026)
+
+P100 CUDA 12.6 / Torch 2.7.1, candidate_v2 SHA256
+8749b18b04a454e582a6c7be4960db3a8aa47d4c4d72e3352ab3aeea37f69488.
+984 games, 873 train / 111 val shards, 46865 / 5953 samples,
+preflight 2.944 s. Replay SHA256
+80d88d774db3e187fd4004f3ebb93f822113be3bb5382104ebffca4c2fffd895.
+Legal trajectories, exact state/collate/CPU loss and gradient parity OK.
+Per-seed index hashes identical across all four modes. Each row 49152
+timed samples (3x64x256), total seconds aggregated before throughput.
+
+| Codec | Workers | Seconds | Samples/s | Loader wait s (%) | Train step s | Startup/warmup s |
+|---|---:|---:|---:|---:|---:|---:|
+| scalar | 0 | 79.553 | 617.853 | 75.643 (95.08%) | 3.910 | 5.830 |
+| scalar | 4 | 19.493 | 2521.542 | 14.397 (73.86%) | 5.095 | 2.359 |
+| vector | 0 | 13.449 | 3654.761 | 9.625 (71.57%) | 3.824 | 0.911 |
+| vector | 4 | 6.233 | 7885.691 | 0.126 (2.02%) | 6.106 | 1.113 |
+
+Peak CUDA allocated ~117.12 MiB across modes. Combined speedup 12.76x
+on timed steps; including startup/warmup (same positions) ~11.62x.
+Maximum within-seed range value loss 0.0001873, policy loss 0.0000190;
+CUDA reductions are not bitwise deterministic, not evidence of strength
+difference. Only throughput measured, not whole selfplay+training cycle.
+Accept vector default and CUDA 4 loader workers, one main Torch CPU
+thread; CPU 0 workers. Train/validation both select the correct collate,
+same replay identity, sampler, checkpoint lineage, metrics, optimizer.
+Manual override --replay-codec scalar|vector --num-workers N
+--torch-threads N. Checkpoint records replay_loader; deploy/service
+--shm-size=1g for safe worker prefetch, no preallocation. No RDZ change.
+Next 2.6: measured precision / memory layout before further architecture
+comparison; FP32 stays default until parity and full search tests.

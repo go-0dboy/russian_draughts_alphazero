@@ -127,6 +127,26 @@ policy capacity только при наличии доказанной необ
 Переходим к 2.5: измерение загрузчика replay и полного training step
 на одинаковых выборках; затем паритет оптимизации и throughput.
 
+2.5a: изолированный training benchmark на зафиксированном replay и
+candidate_v2. Scalar planes vs векторная пакетная сборка 41 planes;
+0 vs 4 DataLoader workers. Одинаковый split, seed, порядок samples,
+FP32, batch 256, AdamW, clipping и loss. 4 warmup + 64 timed steps,
+3 matched seeds; замер loader wait, training step, throughput, VRAM,
+startup и loss. CPU exact state/collate/gradient и реальный
+replay smoke, на сервере также parity первых двух batches каждого seed.
+Скрипт bench_training.sh, итог summary.json; не сохраняет модели.
+Выбирать по полному training throughput, не только синтетическому
+decode. До измерения production trainer использует старый путь.
+
+2.5a завершён: 617.853 -> 7885.691 train samples/s (12.76x)
+векторный codec + 4 CUDA workers, loader wait 95.08% -> 2.02%;
+~117 MiB VRAM, index SHA, CPU tensor/collate/gradient и legal OK.
+Принимаем measured режим на CUDA (1 main Torch thread); CPU vector/0
+workers. Явные manual overrides; checkpoint replay_loader, Docker
+shm-size=1g. Не смешивать тренировочные samples/s с self-play replay/s.
+Далее 2.6: FP32/FP16 и memory layout, отдельная проверка численной
+точности; затем сравнение размеров/SE-ResNet по силе за wall-clock.
+
 | Очередь | Эксперимент | Критерий |
 |---|---|---|
 | 2.1 | Batch 128/256, 16/24/32 self-play workers; время IPC, кодирования, NN, очереди, CPU search | Измерить 64-игровой блок, затем повтор ≥3 раз с разными фиксированными seed; выбрать по positions/hour, а не синтетической скорости |
@@ -204,8 +224,8 @@ russian_draughts_engine_rust использовать на фиксирован�
 
 ## Ближайший эксперимент
 
-На homeneuron: проверить текущие файлы, CI и устройство, затем
-`bash deploy.sh check` для 0.35 и `bash bench_p100.sh 0.35`. Не запускайте
-production install до просмотра логов. Для прямого сравнения можно использовать
-сохранившийся образ 0.34 через `bash bench_p100.sh 0.34`. После проверки
-`bash deploy.sh run` обучает только v3 в auto35, оставляя прежние данные.
+2.6: проверить FP32/FP16 и memory layout на P100; считать drift,
+throughput и VRAM, не переключать production precision до полного
+проверенного self-play/training. На сервере сохранять исходные модели
+и replay read-only для всех benchmarks. Production deploy только после
+проверок: `bash deploy.sh check`, затем `bash deploy.sh run` (v3).

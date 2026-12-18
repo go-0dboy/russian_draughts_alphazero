@@ -51,5 +51,6 @@ jobs:
           python test_data_guards.py
           python test_checkpoint_guard.py
           python test_split.py
+          python test_replay_batch_codec.py
           python selftest.py
           python trainer_selftest.py
