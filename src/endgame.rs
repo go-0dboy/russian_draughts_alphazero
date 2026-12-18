@@ -28,7 +28,14 @@ impl Adjudicator for RoadArbiter {
             return None;
         }
         let mut left = 100_000;
-        let bounds = solve(&mut game.clone(), 24, &mut left);
+        // Prove short tactics before a single deep alternative consumes the budget.
+        let mut copy = game.clone();
+        let mut bounds = UNKNOWN;
+        for depth in 1..=24 {
+            let (a, b) = solve(&mut copy, depth, &mut left);
+            bounds = (bounds.0.max(a), bounds.1.min(b));
+            if bounds.0 == bounds.1 || left == 0 { break; }
+        }
         self.nodes += 100_000 - left;
         let result = match bounds {
             (1, 1) => SearchOutcome::Win,

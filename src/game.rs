@@ -806,6 +806,7 @@ mod road_proof_tests {
         assert_eq!(game.status(), GameStatus::NeedsAdjudication(ROAD));
         let mut arbiter = RoadArbiter::default();
         assert_eq!(arbiter.adjudicate(&game, ROAD), Some(SearchOutcome::Win));
+        assert!(arbiter.nodes < 20);
         assert_eq!(arbiter.proved, 1);
         assert_eq!(game.search_key(), before);
     }
