@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from inference_codec import decode_move
 
 from dataset_format import (
     TRAINING_FLAG_BOARD_POLICY_VALID,
@@ -81,36 +82,6 @@ def encode_state(sample: RawSample) -> torch.Tensor:
     return x
 
 
-def decode_move(move: int, current_side: int):
-    captures = move & 0xFFFF_FFFF
-    to_sq = (move >> 32) & 0x1F
-    from_sq = (move >> 37) & 0x1F
-    cap_count = (move >> 46) & 0xF
-    cap_kings = (move >> 50) & 0xF
-    promotes = (move >> 42) & 1
-    moving_king = (move >> 43) & 1
-    ends_king = (move >> 44) & 1
-    is_capture = (move >> 45) & 1
-    cfrom = _canonical_square(from_sq, current_side)
-    cto = _canonical_square(to_sq, current_side)
-    capmask = np.zeros((32,), dtype=np.float32)
-    bits = captures
-    while bits:
-        lsb = bits & -bits
-        sq = lsb.bit_length() - 1
-        bits ^= lsb
-        capmask[_canonical_square(sq, current_side)] = 1.0
-    meta = np.asarray([
-        cap_count / 12.0,
-        cap_kings / 12.0,
-        float(promotes),
-        float(moving_king),
-        float(ends_king),
-        float(is_capture),
-        (cfrom // 4) / 7.0,
-        (cto // 4) / 7.0,
-    ], dtype=np.float32)
-    return cfrom, cto, capmask, meta
 
 
 def _training_item(shard: TrainingShard, sample_index: int):
