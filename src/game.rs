@@ -701,3 +701,89 @@ fn big_road_chaser(pos: Position) -> Option<Side> {
     }
     None
 }
+
+#[cfg(test)]
+mod adjudication_tests {
+    use super::*;
+    use crate::mcts::*;
+    use crate::{EvalBucket, TtBucket};
+
+    #[test]
+    fn unresolved_big_road_is_only_estimated_below_root() {
+        const NODES: usize = 256;
+        const EDGES: usize = 1024;
+        const TT_BUCKETS: usize = 64;
+        const EVAL_BUCKETS: usize = 64;
+        const POLICY_VALUES: usize = 4096;
+        const BATCH: usize = 4;
+        let mut nodes = [MctsNode::EMPTY; NODES];
+        let mut edges = [MctsEdge::EMPTY; EDGES];
+        let mut tt = [TtBucket::EMPTY; TT_BUCKETS];
+        let mut eval = [EvalBucket::EMPTY; EVAL_BUCKETS];
+        let mut policy = [0.0f32; POLICY_VALUES];
+        let mut scratch = MctsScratch::new();
+        let mut engine = MctsEngine::new(
+            &mut nodes,
+            &mut edges,
+            &mut tt,
+            &mut eval,
+            &mut policy,
+            &mut scratch,
+            MctsConfig {
+                cpuct: 1.5,
+                max_depth: 128,
+                ..MctsConfig::default()
+            },
+        );
+        let mut requests = [BatchEvaluationRequest::EMPTY; BATCH];
+        let mut wdls = [Wdl::DRAW; BATCH];
+        let mut pending = [PendingEvaluation::EMPTY; BATCH];
+        let mut batch_moves = [Move::EMPTY; BATCH * DEFAULT_MOVE_BUFFER_CAPACITY];
+        let mut batch_priors = [0.0f32; BATCH * DEFAULT_MOVE_BUFFER_CAPACITY];
+        let mut path_nodes = [INVALID_NODE; BATCH * (MAX_SEARCH_DEPTH + 1)];
+        let mut path_edges = [INVALID_EDGE; BATCH * MAX_SEARCH_DEPTH];
+        let mut workspace = BatchSearchWorkspace::new(
+            &mut requests,
+            &mut wdls,
+            &mut pending,
+            &mut batch_moves,
+            &mut batch_priors,
+            &mut path_nodes,
+            &mut path_edges,
+        )
+        .unwrap();
+
+        // Synthetic boundary fixture: three men off the long diagonal vs h8.
+        let mut game = Game::new(Position {
+            white: 0b1110, black: 1 << 31, kings: 1 << 31, side_to_move: Side::White,
+        });
+        assert_eq!(game.counters.big_road_chaser, Some(Side::White));
+        game.counters.big_road_chase_moves = 4;
+        let before = game.search_key();
+        let mut policy = NeuralLeafCutoff::default();
+        let scalar = engine.search(&mut game, &mut UniformEvaluator, &mut policy, 32).unwrap();
+        assert_eq!(scalar.stats.simulations, 32);
+        assert!(policy.cutoffs > 0);
+        assert_eq!(game.search_key(), before);
+        engine.reset();
+        policy.cutoffs = 0;
+        let batch = engine.search_batched(&mut game, &mut UniformBatchEvaluator,
+            &mut policy, 32, &mut workspace).unwrap();
+        assert_eq!(batch.stats.simulations, 32);
+        assert!(policy.cutoffs > 0);
+        assert_eq!(game.search_key(), before);
+        engine.reset();
+        assert!(matches!(engine.search(&mut game, &mut UniformEvaluator,
+            &mut NoAdjudicator, 32), Err(SearchError::AdjudicationRequired(_))));
+        assert_eq!(game.search_key(), before);
+        game.counters.big_road_chase_moves = 5;
+        engine.reset();
+        let count = policy.cutoffs;
+        assert!(matches!(engine.search(&mut game, &mut UniformEvaluator,
+            &mut policy, 4), Err(SearchError::AdjudicationRequired(_))));
+        engine.reset();
+        assert!(matches!(engine.search_batched(&mut game, &mut UniformBatchEvaluator,
+            &mut policy, 4, &mut workspace), Err(SearchError::AdjudicationRequired(_))));
+        assert_eq!(policy.cutoffs, count);
+    }
+}
