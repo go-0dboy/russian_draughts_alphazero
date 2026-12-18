@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import mmap
 import struct
 import zlib
@@ -207,10 +208,17 @@ class TrainingShard:
             raise ValueError("quiet move source equals destination")
 
     def validate_semantics(self) -> None:
+        trajectory = hashlib.sha256()
+        self.has_unfinished = False
         expected_policy_offset = 0
         known_flags = TRAINING_FLAG_BOARD_POLICY_VALID | TRAINING_FLAG_HAS_DRAW_CLAIM
         for i in range(len(self)):
             s = self.raw_sample(i)
+            # Current position and actual action only. Search targets, outcome
+            # and engine metadata must not change holdout membership.
+            trajectory.update(s.history[0].to_bytes(16, "little"))
+            trajectory.update((s.selected & ((1 << 42) - 1)).to_bytes(8, "little"))
+            self.has_unfinished |= s.value == TRAINING_VALUE_UNSET
             if not 1 <= s.history_len <= NETWORK_HISTORY:
                 raise ValueError(f"sample {i}: invalid history length {s.history_len}")
             if s.value not in (-1, 0, 1, TRAINING_VALUE_UNSET):
@@ -258,3 +266,4 @@ class TrainingShard:
                 raise ValueError(f"sample {i}: empty selected move without draw-claim action")
         if expected_policy_offset != self.header.policy_count:
             raise ValueError("orphan policy entries at end of shard")
+        self.trajectory_sha256 = trajectory.hexdigest()

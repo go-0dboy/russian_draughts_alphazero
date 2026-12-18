@@ -95,12 +95,12 @@ print("validation weighting is batch-size invariant: OK")
 
 # Fake immutable replay metadata: path, samples, policies, family, version, crc, mtime.
 info100 = [
-    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i, str(i))
     for i in range(100)
 ]
 train100, val100 = split_shards(info100, 0.10, 123456)
 info110 = info100 + [
-    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i)
+    (f"game_{i:04}.rdz", 40 + i % 9, 200 + i, 0x1234, 2, 0xA0000000 + i, i, str(i))
     for i in range(100, 110)
 ]
 train110, val110 = split_shards(info110, 0.10, 123456)
@@ -157,6 +157,13 @@ with tempfile.TemporaryDirectory(prefix="rdz-lru-") as td:
         p = Path(td) / f"game_{i:03}.rdz"
         write_tiny_shard(p, i)
         paths.append(p)
+    from train import shard_info, make_dataset
+    checked = shard_info(paths, 0, 0)
+    assert len({x[7] for x in checked}) == 1
+    compact = make_dataset(checked, 2)
+    assert len(compact) == len(paths) and not compact.indices
+    assert compact[-1]["value"] == compact[len(paths)-1]["value"]
+    compact.close()
     ds = MixedReplayDataset(paths, max_open_shards=2, prevalidated=False)
     for i in range(len(ds)):
         _ = ds[i]
@@ -205,6 +212,13 @@ if engine.is_file():
         assert budget["steps"] == math.ceil(budget["samples"]/256)
         subprocess.run(cmd, check=True, env=env, timeout=60)
         assert state.read_bytes() == saved
+        shard_path = next((root / "auto-test").rglob("*.rdz"))
+        original = shard_path.read_bytes()
+        shard_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        failed = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=60)
+        assert failed.returncode and "replay changed" in failed.stderr
+        assert state.read_bytes() == saved
+        shard_path.write_bytes(original)
         assert len(list((root / "auto-test").glob("v*/part*/summary.json"))) == 2
         print("automatic training v1 -> v2 -> v3 and restart OK")
 
@@ -260,15 +274,17 @@ if engine.is_file():
         shutil.copyfile(b, root/"models/candidate_v2.rdnn")
         shutil.copyfile(b.with_name("train.best.pt"), root/"checkpoints/gen002.best.pt")
         shutil.copytree(b.parent/"part00000000", root/"replay/run_gen001")
+        from server_check import check
+        assert check(root, "cpu")["unique_gen001"] > 0
         cmd.remove("--bootstrap")
         cmd[3:3] = ["--grow-at", "3=10x128", "--grow-at", "5=15x128"]
         cmd[-1] = "3"
         subprocess.run(cmd, check=True, env=env, timeout=180)
-        production = json.loads((root/"auto33/state.json").read_text())
+        production = json.loads((root/"auto34/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["performance"]["architecture"] == "10x128"
         assert production["champion_sha256"] == interrupted["champion_sha256"]
-        wide = root / "auto33/v000003/model.rdnn"
+        wide = root / "auto34/v000003/model.rdnn"
         match(wide, b, True)
         short = subprocess.run([engine, wide, root/"wide", "2", "4", "2", "123", "wide", "1", "1", "0"],
                        cwd=repo, env=dict(env, AZ_TORCH_DEVICE="cpu"), capture_output=True, text=True, timeout=120)

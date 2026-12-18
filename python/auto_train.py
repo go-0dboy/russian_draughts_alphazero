@@ -4,7 +4,7 @@ import time
 import progress
 import math
 import zlib
-from model_io import HEADER_SIZE
+from model_io import HEADER_SIZE, MODEL_FAMILY
 import fcntl
 import hashlib
 import json
@@ -13,6 +13,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import shutil
+from replay_guard import fingerprint, prior_games
 
 from arena_control import assess, check_space, prune
 import torch
@@ -34,7 +36,7 @@ def write_json(path, obj):
 def verify(model, checkpoint, version):
     net = network_for_file(model)
     meta = load_rdnn(net, model)
-    if meta.model_version != version:
+    if meta.model_family != MODEL_FAMILY or meta.model_version != version:
         raise ValueError("wrong RDNN version")
     if checkpoint:
         obj = torch.load(checkpoint, map_location="cpu", weights_only=False)
@@ -112,12 +114,18 @@ def cycle(args, home, env):
     data = args.data
     config = {k: v for k, v in vars(args).items() if k not in ("until", "data", "arena", "every", "pairs", "reserve", "prune")}
     state_file = home / "state.json"
+    excluded = home / "prior-games.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
-        if state.get("schema") != 33:
+        if state.get("schema") != 34:
             raise ValueError("unsupported run state; use a fresh data directory")
         if state["config"] != config:
             raise ValueError("settings changed; restore original options")
+        if hashlib.sha256(excluded.read_bytes()).hexdigest() != state["prior_sha256"]:
+            raise ValueError("prior game exclusion list changed")
+        for path in state["replay"]:
+            if fingerprint(data/path) != state["replay_sha256"][path]:
+                raise ValueError(f"replay changed since last commit: {path}")
     else:
         start = 1 if args.bootstrap else 2
         model = ROOT / "models/bootstrap_a2_v1.rdnn" if args.bootstrap else data / "models/candidate_v2.rdnn"
@@ -126,9 +134,12 @@ def cycle(args, home, env):
         initial = [] if args.bootstrap else ["replay/run_gen001"]
         if initial and not any((data / initial[0]).rglob("*.rdz")):
             raise ValueError("missing gen001 replay")
-        state = dict(schema=33, config=config, latest=start, champion=None if args.bootstrap else 2,
+        state = dict(schema=34, config=config, latest=start, champion=None if args.bootstrap else 2,
                      sha256=digest, replay=initial)
         state["champion_sha256"] = digest if not args.bootstrap else None
+        write_json(excluded, prior_games(data/initial[0], MODEL_FAMILY) if initial else [])
+        state["prior_sha256"] = hashlib.sha256(excluded.read_bytes()).hexdigest()
+        state["replay_sha256"] = {p: fingerprint(data/p) for p in initial}
         write_json(state_file, state)
 
     def refresh():
@@ -161,6 +172,7 @@ def cycle(args, home, env):
         folder.mkdir(exist_ok=True)
         log = folder / "cycle.log"
         replay = list(state["replay"])
+        hashes = dict(state["replay_sha256"])
         seconds = published = 0
         for offset in range(0, args.games, args.chunk):
             count = min(args.chunk, args.games-offset)
@@ -168,18 +180,24 @@ def cycle(args, home, env):
             if not part.exists():
                 check_space(home, args.reserve)
                 tmp = Path(tempfile.mkdtemp(dir=folder, prefix=".pending-"))
-                seed = int.from_bytes(hashlib.sha256(f"az23/{v}/{offset}".encode()).digest()[:8], "little")
-                print(f"Самоигра v{v}, партии {offset+1}–{offset+count}", flush=True)
-                started = time.monotonic()
-                summary = json.loads(execute([args.engine, model, tmp, count, args.sims, 256,
-                    seed, f"g{v:06}_{offset:08}", args.workers, 1, 1000], log, env))
-                if (summary["games"] != count or summary["errors"] or
-                        summary["published"] < count * args.minimum or
-                        summary["published"] != len(list(tmp.rglob("*.rdz")))):
-                    raise RuntimeError(f"bad self-play batch: {summary}")
-                summary.update(seconds=time.monotonic()-started, parent_sha256=state["sha256"], offset=offset)
-                write_json(tmp / "summary.json", summary)
-                tmp.rename(part)
+                try:
+                    seed = int.from_bytes(hashlib.sha256(f"az23/{v}/{offset}".encode()).digest()[:8], "little")
+                    print(f"Самоигра v{v}, партии {offset+1}–{offset+count}", flush=True)
+                    started = time.monotonic()
+                    summary = json.loads(execute([args.engine, model, tmp, count, args.sims, 256,
+                        seed, f"g{v:06}_{offset:08}", args.workers, 1, 1000], log, env))
+                    if (summary["games"] != count or summary["errors"] or
+                            summary["published"] < count * args.minimum or
+                            summary["published"] != len(list(tmp.rglob("*.rdz")))):
+                        raise RuntimeError(f"bad self-play batch: {summary}")
+                    summary.update(seconds=time.monotonic()-started, sha256=fingerprint(tmp), parent_sha256=state["sha256"], offset=offset)
+                    write_json(tmp / "summary.json", summary)
+                    tmp.rename(part)
+                finally:
+                    if tmp.exists():
+                        shutil.rmtree(tmp)
+            elif fingerprint(part) != json.loads((part/"summary.json").read_text())["sha256"]:
+                raise ValueError(f"replay chunk changed: {part}")
             summary = json.loads((part / "summary.json").read_text())
             if (summary.get("parent_sha256") != state["sha256"] or summary.get("offset") != offset
                     or summary["games"] != count or summary["errors"] or summary["published"] < count*args.minimum):
@@ -189,6 +207,7 @@ def cycle(args, home, env):
             seconds += summary["seconds"]
             published += summary["published"]
             replay.append(str(part.relative_to(data)))
+            hashes[replay[-1]] = summary["sha256"]
 
         # Keep complete chunks at the boundary. train.py deduplicates and caps shards.
         size = 0
@@ -204,7 +223,7 @@ def cycle(args, home, env):
         best = folder / "train.best.pt"
         # Restart interrupted training from the immutable parent, never double-step AdamW.
         cmd = [sys.executable, "-u", ROOT / "python/train.py", *(data / p for p in replay),
-               "--model-version", v+1, "--device", args.device, "--epochs", args.epochs,
+               "--prior-games", excluded, "--model-version", v+1, "--device", args.device, "--epochs", args.epochs,
                "--replay-ratio", args.replay_ratio, "--batch-size", 256, "--seed", 20261219+v, "--val-fraction", args.validation,
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
@@ -230,6 +249,7 @@ def cycle(args, home, env):
         del info
         if not budget or budget["source"] != v or budget["ratio"] != args.replay_ratio:
             raise ValueError("unexpected training budget")
+        state["replay_sha256"] = {p: hashes[p] for p in replay}
         state.update(latest=v+1, sha256=digest, replay=replay, budget=budget)
         if state["champion"] is None:
             state.update(champion=v+1, champion_sha256=digest)
@@ -290,7 +310,7 @@ def main():
             or not 0 <= args.validation < 1):
         p.error("invalid loop configuration")
     args.data = args.data.resolve()
-    home = args.data / ("auto-test" if args.bootstrap else "auto33")
+    home = args.data / ("auto-test" if args.bootstrap else "auto34")
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, AZ_TORCH_DEVICE=args.device, AZ_TORCH_BATCH="256")
     env["AZ_TEMPERATURE_PLIES"] = str(args.temperature_plies)

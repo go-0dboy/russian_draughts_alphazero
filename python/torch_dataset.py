@@ -172,6 +172,8 @@ class MixedReplayDataset(torch.utils.data.Dataset):
         self.prevalidated = bool(prevalidated)
         self.paths: list[Path] = []
         self.indices: list[tuple[int, int]] = []
+        self.ends = []
+        self.counts = []
         self._cache: OrderedDict[int, TrainingShard] = OrderedDict()
 
         for shard_id, entry in enumerate(shard_entries):
@@ -183,6 +185,12 @@ class MixedReplayDataset(torch.utils.data.Dataset):
                 expected_count = None
             self.paths.append(path)
 
+            if prevalidated and expected_count is not None:
+                self.counts.append(expected_count)
+                self.ends.append((self.ends[-1] if self.ends else 0) + expected_count)
+                continue
+            if prevalidated:
+                raise ValueError("prevalidated replay needs per-shard counts")
             # If full replay preflight has already run, open without repeating
             # CRC/semantic validation. We still parse header/layout/size.
             with TrainingShard(
@@ -213,6 +221,9 @@ class MixedReplayDataset(torch.utils.data.Dataset):
         # CRC + semantic scans on every LRU re-open would make large replay I/O
         # quadratic in practice.
         shard = TrainingShard(path, verify_crc=False, verify_semantics=False)
+        if self.prevalidated and len(shard) != self.counts[shard_id]:
+            shard.close()
+            raise ValueError(f"replay size changed: {path}")
         self._cache[shard_id] = shard
         while len(self._cache) > self.max_open_shards:
             _old_id, old = self._cache.popitem(last=False)
@@ -241,10 +252,18 @@ class MixedReplayDataset(torch.utils.data.Dataset):
             pass
 
     def __len__(self) -> int:
-        return len(self.indices)
+        return self.ends[-1] if self.ends else len(self.indices)
 
     def __getitem__(self, item: int):
-        shard_id, sample_id = self.indices[item]
+        if self.prevalidated:
+            if item < 0:
+                item += len(self)
+            if not 0 <= item < len(self):
+                raise IndexError(item)
+            shard_id = bisect_right(self.ends, item)
+            sample_id = item - (self.ends[shard_id-1] if shard_id else 0)
+        else:
+            shard_id, sample_id = self.indices[item]
         return _training_item(self._get_shard(shard_id), sample_id)
 
 

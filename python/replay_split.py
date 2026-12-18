@@ -27,9 +27,14 @@ def window(info, limit):
     return sorted(unique.values(), key=order)[-limit:]
 
 
-def split_shards(info, val_fraction, seed):
+def split_shards(info, val_fraction, seed, prior_games=()):
     train, val = [], []
     for x in sorted(info, key=shard_identity):
-        score = split_score(shard_identity(x), seed)
-        (val if score < int(val_fraction * (1 << 64)) else train).append(x)
+        key = x[7]
+        score = split_score((key,), seed)
+        if score < int(val_fraction * (1 << 64)):
+            if key not in prior_games:
+                val.append(x)
+        else:
+            train.append(x)
     return train, val

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+import json
 from dataset_format import HEADER_SIZE
 from replay_split import window, split_shards, shard_identity, identity_text
 import math
@@ -23,7 +24,7 @@ from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
 from project_version import print_banner
 
 CHECKPOINT_FORMAT = 2
-SPLIT_SCHEMA = "payload-blake2-v2"
+SPLIT_SCHEMA = "trajectory-blake2-v3"
 
 
 def policy_loss(logits, visits, owners, policy_valid):
@@ -78,6 +79,8 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
         with TrainingShard(path) as shard:
             if shard.header.model_version < min_source_version:
                 continue
+            if not len(shard) or shard.has_unfinished:
+                raise ValueError(f"empty or unfinished replay: {path}")
             info.append((
                 path,
                 shard.header.sample_count,
@@ -86,6 +89,7 @@ def shard_info(paths, min_source_version: int, replay_window_shards: int):
                 shard.header.model_version,
                 shard.header.payload_crc32,
                 hashlib.sha256(shard._mmap[HEADER_SIZE:]).hexdigest(),
+                shard.trajectory_sha256,
             ))
     if not info:
         raise SystemExit("no replay shards remain after filtering")
@@ -346,6 +350,7 @@ def main():
     ap.add_argument("--max-open-shards", type=int, default=32, help="mmap/FD LRU size per Dataset process")
     ap.add_argument("--best-checkpoint", help="best validation checkpoint; default: <checkpoint>.best.pt")
     ap.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
+    ap.add_argument("--prior-games", type=Path, help="trajectory hashes excluded from validation")
     args = ap.parse_args()
 
     checkpoint_path = Path(args.checkpoint)
@@ -365,7 +370,9 @@ def main():
 
     replay_paths = expand_inputs(args.dataset)
     info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
-    train_info, val_info = split_shards(info, args.val_fraction, args.split_seed)
+    prior = set(json.loads(args.prior_games.read_text())) if args.prior_games else set()
+    train_info, val_info = split_shards(info, args.val_fraction, args.split_seed, prior)
+    print("prior games excluded from validation", len(info)-len(train_info)-len(val_info))
     if not train_info or (args.val_fraction and not val_info):
         raise SystemExit("Empty train/validation partition. Add more games or explicitly use --val-fraction 0 for smoke tests.")
     versions = sorted({x[4] for x in info})
