@@ -95,6 +95,21 @@ H2D 7.83%. Эксперимент 2.4b: перенести expansion на GPU с
 паритетом, затем 2.3b: оптимизировать policy head без копии
 [M,C,32]. Сохранить фиксированную архитектуру и targets; изменения
 измерять отдельно. Подробности P100-BASELINE-0.35.md.
+В PR нового эксперимента два независимых переключателя, 2x2 test
+(control/device/indexed/both), отдельная проверка полного tensor parity
+и logits/gradient parity. Production trainer сохраняет reference head.
+Сценарий `bench_forward.sh` (reuse Rust binary по хешу).
+
+18.12, device expansion принят: 57.837 -> 67.783 replay/s
+(+17.20%, 191/192 в каждом варианте, 0 errors/truncation).
+Indexed head отклонён для 6x64: 56.574 replay/s (-2.18%); both
+67.100 (-1.01% против device). Исследовательский код сохранён
+в experiment/p100-indexed-reference; в production head остаётся
+reference. CUDA compact использует device expansion по умолчанию.
+Следующий эксперимент 2.2: TT / NN cache capacity; фиксировать hit/miss,
+реальную память и одинаковый budget; не отключать транспозиции без
+отдельного доказательства. Более крупные сети повторно проверить после
+основной оптимизации.
 
 | Очередь | Эксперимент | Критерий |
 |---|---|---|
