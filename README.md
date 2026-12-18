@@ -1,5 +1,24 @@
-# Русские шашки AlphaZero 0.27.0
+# Русские шашки AlphaZero 0.28.0
 
+## 0.28 — проверка исключения для большой дороги
+
+В nn_match и nn_selfplay_shared при реальном достижении порога пяти ходов
+RoadArbiter проверяет, есть ли вынужденный выигрыш при оптимальных ответах
+любой из сторон. Основание — [п. 6.1.8.5](https://www.consultant.ru/document/cons_doc_LAW_413197/a08fc2599768fadda20731474aa5ced423fad057/).
+Для самоигры доказанный результат засчитывается досрочно. Это соглашение
+движка, не имитация решения судьи. В поиске доказательства пропускается
+сам триггер большой дороги, сохраняются остальные автоматические правила
+и возможности заявить повторение. Судейские заявления об очевидной ничьей
+не моделируются. Максимум 24 полухода и 100000 узлов на обращение.
+Неразрешённые ветви сохраняют диапазон возможных исходов. Только совпадение
+нижней и верхней границ даёт результат. Неизвестные исходы не публикуются.
+Внутри обычной симуляции MCTS остаётся приблизительная нейросетевая отсечка.
+
+В отчёте самоигры proved — число доказанных исходов, proof_nodes — узлы
+решателя, adjudication — нерешённые попытки. bash retry_gen001.sh повторяет
+выбранные по журналам попытки исходной v1 отдельно от обучения. Для сравнения
+с 0.27 нужен также контрольный полный прогон на тех же seed, поскольку
+в 0.21 остановки могли происходить ещё внутри расчётных вариантов.
 ## Бюджет обучения
 
 Каждое обновление берёт ceil(F × R) примеров из всего обучающего окна.
@@ -27,15 +46,15 @@ replay/run_gen001 в том же корне. Сохраните резервну
 тестовой директории. Старая сессия auto/ не импортируется.
 
 ```bash
-sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.27 .
-sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.27
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.28 .
+sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.28
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data" draughts-selfplay:0.27 \
+  -v "$HOME/az-training:/data" draughts-selfplay:0.28 \
   python -u python/auto_train.py /data --until 3
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.27 \
-  nn_match /data/auto27/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.28 \
+  nn_match /data/auto28/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 
 Первый build загружает PyTorch cu126, локальная v0.20 не нужна.
@@ -54,7 +73,7 @@ sudo journalctl -fu az-training.service
 Служба рассчитана на /home/go_0dboy/az-training и /mnt/ai-models.
 Цель v12, турниры v7 и v12 по 100 пар. Запуск до той же версии идемпотентен.
 Для изменения цели обновите --until в службе и перезагрузите конфигурацию.
-Состояние auto27/state.json, результаты auto27/vNNNNNN/{generation,arena}.json.
+Состояние auto28/state.json, результаты auto28/vNNNNNN/{generation,arena}.json.
 Сбой внутри блока повторяет до 250 попыток, прерванное обучение или матч
 повторяются целиком. Сбой арены блокирует цикл до успешного повтора.
 Минимум 90% публикаций в блоке. Порог свободного места 5 ГиБ до этапа,
