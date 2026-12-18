@@ -275,3 +275,8 @@ for count in (3, 7, 19):
     assert draws == indices() and len(draws) == count
     assert len(set(draws[:7])) == min(7,count)
 print("budget sampler reproducibility OK")
+
+if engine.is_file():
+    from test_benchmark import test_benchmark
+    subprocess.run(["cargo", "build", "--example", "nn_bench"], cwd=engine.parents[3], check=True)
+    test_benchmark(engine.parents[3])
