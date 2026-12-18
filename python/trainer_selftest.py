@@ -369,6 +369,34 @@ if engine.is_file():
             torch.set_num_threads(old_threads)
         print("resident precision/layout benchmark CPU parity OK")
 
+        # Fresh-architecture screen on distinct real replay shards: same
+        # updates, one validation shard, research-only final weights.
+        from bench_architectures import run_architecture
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            assert len(replay_info) >= 2
+            arch_args = SimpleNamespace(device="cpu", batch_size=4, workers=0,
+                                        lr=1e-3, inference_steps=2, inference_warmup=1,
+                                        weights_dir=root/"research-only")
+            arch_draws = [[0, 1, 2, 3]]
+            arch_probe = make_batches(replay_info[:1],arch_draws[0],4,torch.device("cpu"))
+            arch_rows = [run_architecture(arch_args,name,42,replay_info[:1],replay_info[1:2],
+                                         arch_draws,arch_probe,"test-replay")
+                         for name in ("6x64","6x64-se")]
+            assert len({r["epochs"][0]["indices_sha256"] for r in arch_rows}) == 1
+            assert math.isclose(arch_rows[0]["initial_validation"]["loss"],
+                                arch_rows[1]["initial_validation"]["loss"], rel_tol=1e-7, abs_tol=1e-7)
+            for row in arch_rows:
+                assert row["training_samples"] == 4 and row["training_steps"] == 1
+                assert row["resident_inference"]["samples"] == 8
+                artifact = torch.load(arch_args.weights_dir/row["research_weights"],
+                                      map_location="cpu",weights_only=True)
+                assert artifact["format"] == "architecture-research-v1"
+        finally:
+            torch.set_num_threads(old_threads)
+        print("real replay architecture research screen OK")
+
 from test_arena_control import test_control
 test_control()
 

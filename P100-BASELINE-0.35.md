@@ -592,3 +592,59 @@ unmeasured factor; variable batch shapes in self-play require caution.
 Close 2.6a; merge benchmark and recorded results, not any precision
 changes. Next: architecture screen using same game-level replay split,
 equal sample budgets and fresh initialization over multiple seeds.
+
+## Experiment 4.1a: architecture screening (research, no RDNN change)
+
+Fixed gen001 train/validation game-level split 90/10, CRC and Rust legal
+validation, use only replay WDL and MCTS policy targets. Fresh random
+initialization for every model, three matched seeds (20261236–38),
+3 complete epochs, batch 256, FP32/NCHW, AdamW LR 0.001, wd 0.0001,
+grad clipping 5, vector codec + 4 CUDA workers, one main Torch thread.
+Each epoch uses the same explicit permutation of the exact train indices
+for every architecture with that seed; hashes recorded. Validation
+identical across candidates. Do not initialize v2 (already trained on
+this replay; its earlier split is different). Not an independent holdout
+for v2 and not final evidence of playing strength.
+
+| Model | Blocks | Channels | SE reduction | Parameters approx |
+|---|---:|---:|---:|---:|
+| 6x64 control | 6 | 64 | - | 494340 |
+| 4x64 | 4 | 64 | - | 346628 |
+| 6x64-se | 6 | 64 | 8 | 500916 |
+| 8x64 | 8 | 64 | - | 642052 |
+| 8x96 | 8 | 96 | - | 1401924 |
+| 8x96-se | 8 | 96 | 8 | 1421220 |
+
+ResearchNet reuses actual legal move scoring and WDL head without
+production RDNN changes. SE squeeze averages 32 playable cells of
+the residual branch, excitation C/8 hidden units, 2*sigmoid gate.
+For each SE pair common weights copied from matching freshly seeded plain
+network, zero final gate layer gives exact initial identity (CI test).
+No BN, attention, classical-engine targets, board policy simplification,
+or additional labels. Different widths/depths use same initialization
+procedure, not falsely claimed equal random tensors. Optional sizes
+10x96/10x128/15x128 via --architectures; do not jump to larger by default.
+
+Report initial and per-epoch validation WDL CE/accuracy/Brier/
+confidence ECE, policy CE/top1 and nonforced CE/KL/top1 against MCTS
+visit distribution (ties handled as in trainer), counts, train
+samples/s, equal samples and steps, end-to-end train+val elapsed, peak
+VRAM, resident forward/WDL softmax/logits throughput on 4 fixed
+train batches (not full MCTS). The scratch probe is kept resident
+during training, so memory includes it in every candidate.
+Export only research-only `architecture-research-v1` final equal-budget
+.pt files (hash recorded; no RDNN/checkpoint promotion) to isolated
+~/az-bench/.../research-weights. Retain to avoid repeating screening;
+do not load them into production auto_train as normal checkpoints.
+
+```bash
+bash bench_architectures.sh
+```
+
+3 seeds x 6 architectures = 18 runs; 3 epochs each. Optional
+AZ_ARCH_EPOCHS, AZ_ARCH_REPEATS, --architectures, --samples-per-epoch;
+shortened runs are exploratory only. Compare seed-paired learning
+curves and compute costs, not single final validation number.
+Next: shortlist, implement actual RDNN/Rust parity for selected
+architecture(s), paired arena using equal search and equal wall-clock
+budgets and self-play cycles. No design is champion from screening alone.

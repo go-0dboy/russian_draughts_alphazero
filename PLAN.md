@@ -237,8 +237,16 @@ FP32/NHWC 43424/11915; AMP/NCHW 66476/10719; AMP/NHWC 79588/10208.
 Все numerical guards прошли, но выигрыша в скорости нет. Оставляем
 FP32/NCHW, FP16 повторно проверим на выбранных более крупных сетях.
 Не расходовать MCTS прогоны на замедлившиеся варианты.
-Далее: 4.1 архитектурный screening, одинаковый replay split и бюджет,
-свежая инициализация, три seeds, held-out metrics и resident throughput.
+4.1a: `bash bench_architectures.sh`, 6x64/4x64/6x64-SE/8x64/
+8x96/8x96-SE. Fresh seeds 20261236–38, equal 3 full train epochs,
+FP32 NCHW, 256 batch, vector+4 workers, exact sample permutations.
+SE playable-cell pooling, C/8, identity-initialized 2*sigmoid gating;
+common initial weights match plain base. Initial and epoch validation
+WDL CE/accuracy/Brier/ECE, policy CE/top1/nonforced KL/CE/top1,
+samples/sec, wall-clock train+val, VRAM and resident inference.
+Weights isolated in research-only .pt (not RDNN/promoted model).
+Do not choose by one validation value; shortlist then implement
+Rust/RDNN parity and assess actual paired arena/learning per hour.
 На сервере сохранять исходные модели
 и replay read-only для всех benchmarks. Production deploy только после
 проверок: `bash deploy.sh check`, затем `bash deploy.sh run` (v3).
