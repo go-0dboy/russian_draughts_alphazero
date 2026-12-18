@@ -233,10 +233,13 @@ fn run_worker(
     let run_dir = replay_root.join(format!("run_{run_id}"));
     let worker_dir = run_dir.join(format!("worker_{worker_id:04}"));
     create_dir_all(&worker_dir).expect("cannot create replay worker directory");
+    let temperature_plies = std::env::var("AZ_TEMPERATURE_PLIES")
+        .map(|s| s.parse::<u16>().expect("invalid AZ_TEMPERATURE_PLIES"))
+        .unwrap_or(SelfPlayConfig::default().temperature_plies);
     let meta = format!(
         "format=2\nrun_id={run_id}\nworker_id={worker_id}\nmodel_family=0x{:016x}\nmodel_version={}\n\
          simulations_per_move={simulations}\nmax_plies={max_plies}\nbase_seed=0x{base_seed:016x}\n\
-         root_proof=road_v1\ninterior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
+         root_proof=road_v1\ninterior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v3\ninference={inference}\ntemperature=1.0\ntemperature_plies={temperature_plies}\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
@@ -282,6 +285,7 @@ fn run_worker(
             SelfPlayConfig {
                 simulations_per_move: simulations,
                 max_plies,
+                temperature_plies,
                 seed: game_seed,
                 ..SelfPlayConfig::default()
             },

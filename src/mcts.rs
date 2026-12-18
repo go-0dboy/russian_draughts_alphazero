@@ -986,9 +986,7 @@ impl<'a> MctsEngine<'a> {
 
     #[inline(always)]
     fn random_open01(&mut self) -> f64 {
-        // 53 random mantissa bits, strictly inside (0, 1).
-        let bits = self.next_random_u64() >> 11;
-        (bits as f64 + 0.5) * (1.0 / 9007199254740992.0)
+        open_unit(self.next_random_u64())
     }
 
     fn random_standard_normal(&mut self) -> f64 {
@@ -2575,4 +2573,15 @@ fn normalize_priors(priors: &mut [f32]) -> Result<(), EvaluationError> {
         i += 1;
     }
     Ok(())
+}
+
+/// Midpoints of 2^52 bins. With 53 bits the largest midpoint rounds to 1.
+pub(crate) fn open_unit(raw: u64) -> f64 {
+    ((raw >> 12) as f64 + 0.5) * (1.0 / 4503599627370496.0)
+}
+
+#[test]
+fn sampling_endpoints_are_excluded() {
+    assert!(open_unit(0) > 0.0);
+    assert!(open_unit(u64::MAX) < 1.0);
 }

@@ -114,7 +114,7 @@ def cycle(args, home, env):
     state_file = home / "state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
-        if state.get("schema") != 30:
+        if state.get("schema") != 31:
             raise ValueError("unsupported run state; use a fresh data directory")
         if state["config"] != config:
             raise ValueError("settings changed; restore original options")
@@ -126,7 +126,7 @@ def cycle(args, home, env):
         initial = [] if args.bootstrap else ["replay/run_gen001"]
         if initial and not any((data / initial[0]).rglob("*.rdz")):
             raise ValueError("missing gen001 replay")
-        state = dict(schema=30, config=config, latest=start, champion=None if args.bootstrap else 2,
+        state = dict(schema=31, config=config, latest=start, champion=None if args.bootstrap else 2,
                      sha256=digest, replay=initial)
         state["champion_sha256"] = digest if not args.bootstrap else None
         write_json(state_file, state)
@@ -246,6 +246,7 @@ def main():
     p.add_argument("--device", choices=["cpu", "cuda"], default="cuda")
     for name, default in dict(games=1000, chunk=250, sims=800, workers=32, epochs=1, window=10000).items():
         p.add_argument("--"+name, type=int, default=default)
+    p.add_argument("--temperature-plies", type=int, default=20)
     p.add_argument("--replay-ratio", type=float, default=1.0)
     p.add_argument("--validation", type=float, default=0.1)
     p.add_argument("--minimum", type=float, default=0.9)
@@ -257,6 +258,8 @@ def main():
     args = p.parse_args()
     if not math.isfinite(args.replay_ratio) or args.replay_ratio <= 0:
         p.error("invalid replay ratio")
+    if not 0 <= args.temperature_plies <= 256:
+        p.error("temperature plies must be in 0..256")
     if args.window < args.games:
         p.error("window must fit a complete fresh generation")
     if args.epochs != 1:
@@ -268,9 +271,10 @@ def main():
             or not 0 <= args.validation < 1):
         p.error("invalid loop configuration")
     args.data = args.data.resolve()
-    home = args.data / ("auto-test" if args.bootstrap else "auto30")
+    home = args.data / ("auto-test" if args.bootstrap else "auto31")
     home.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, AZ_TORCH_DEVICE=args.device, AZ_TORCH_BATCH="256")
+    env["AZ_TEMPERATURE_PLIES"] = str(args.temperature_plies)
     env.pop("AZ_GAME_IDS", None)
     with (home / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

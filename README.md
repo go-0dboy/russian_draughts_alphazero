@@ -1,13 +1,53 @@
-# Русские шашки AlphaZero 0.30.0
+# Русские шашки AlphaZero 0.31.0
 
-## 0.30 — история обучения и силы
+## 0.31 — проверка поиска и целей обучения
 
-Новый каталог auto30. Производственный старт с v2 и gen001. Старые каталоги
-автоцикла не импортируются. Сводка auto30/progress.json обновляется атомарно
+Сверка с [Silver et al., Configuration, стр. 19](https://storage.googleapis.com/deepmind-media/DeepMind.com/Blog/alphazero-shedding-new-light-on-chess-shogi-and-go/alphazero_preprint.pdf).
+Автоцикл начинает отдельную серию auto31. Данные v2 и gen001 остаются входом.
+Не продолжайте прерванный запуск 0.30 с новым исполняемым файлом.
+
+* В src/mcts.rs выбор максимизирует Q + 1.5 P sqrt(N + 1)/(1 + n).
+  N включает посещение при раскрытии узла. Это наш вариант PUCT.
+  При обратном проходе знак меняется после полного хода, включая серию взятий.
+* На корне самоигры 25% шума, α=0.3. Статья подбирает α по типичному
+  ветвлению игры. Шахматное значение пока лишь исходная гипотеза для шашек.
+  Внутренние узлы и арена используют чистые вероятности.
+* В статье при обучении описан выбор пропорционально посещениям. У нас
+  --temperature-plies 20 в auto_train.py, затем жадный выбор. Для сравнения
+  с выборкой всю партию задайте 256 в отдельном каталоге данных. Для
+  nn_selfplay_shared напрямую используется AZ_TEMPERATURE_PLIES.
+  При равенстве посещений жадный выбор теперь одинаков в самоигре и на арене.
+  Сначала сравнивается исходная вероятность сети, затем порядок хода.
+* В пакетном поиске ожидающие пути временно учитываются в посещениях.
+  Раскрытие свежего корня занимает одну симуляцию. При бюджете 800 остаётся
+  799 посещений действий. Для контроля запустите на одном корпусе и модели
+  после cargo build --release --example nn_bench
+
+```bash
+python3 python/benchmark.py "$CORPUS" "$MODEL" --compare-batches --sims 800 --limit 100 --ply 12
+```
+
+Сравниваются 1 и 8 листьев одного поиска на CPU. Это отдельный параметр от
+размера пакета GPU. changed считает смены решения, mean_visit_tv — среднюю
+половину суммы абсолютных разностей долей посещений, mean_abs_value_delta —
+среднее абсолютное изменение оценки. reference_hits содержит совпадения
+с сыгранным ходом для 1 и 8. Различия не дают оценки силы без парного матча.
+
+В src/selfplay.rs цель Policy сохраняет исходные посещения независимо от
+температуры. Виртуальные заявления ничьей при повторении учитываются
+отдельно. При отсутствии посещений обычных ходов python/train.py исключает
+пример из Policy. Value обучается на исходе WDL для стороны хода.
+Недоказанные спорные окончания исключаются из публикации. Смещение от
+этого отбора и качество приближения внутри дерева требуют отдельных замеров.
+
+## История обучения и силы
+
+Производственный старт с v2 и gen001. Старые каталоги
+автоцикла не импортируются. Сводка auto31/progress.json обновляется атомарно
 после поколения и турнира. Просмотр на сервере без PyTorch из корня проекта
 
 ```bash
-python3 python/progress.py "$HOME/az-training/auto30"
+python3 python/progress.py "$HOME/az-training/auto31"
 ```
 
 На каждом турнире кандидат играет с чемпионом и с родителем на одинаковых
@@ -110,15 +150,15 @@ replay/run_gen001 в том же корне. Сохраните резервну
 тестовой директории. Старая сессия auto/ не импортируется.
 
 ```bash
-sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.30 .
-sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.30
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.31 .
+sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.31
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data" draughts-selfplay:0.30 \
+  -v "$HOME/az-training:/data" draughts-selfplay:0.31 \
   python -u python/auto_train.py /data --until 3
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.30 \
-  nn_match /data/auto30/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.31 \
+  nn_match /data/auto31/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 
 Первый build загружает PyTorch cu126, локальная v0.20 не нужна.
@@ -137,7 +177,7 @@ sudo journalctl -fu az-training.service
 Служба рассчитана на /home/go_0dboy/az-training и /mnt/ai-models.
 Цель v12, турниры v7 и v12 по 100 пар. Запуск до той же версии идемпотентен.
 Для изменения цели обновите --until в службе и перезагрузите конфигурацию.
-Состояние auto30/state.json, результаты auto30/vNNNNNN/{generation,arena}.json.
+Состояние auto31/state.json, результаты auto31/vNNNNNN/{generation,arena}.json.
 Сбой внутри блока повторяет до 250 попыток, прерванное обучение или матч
 повторяются целиком. Сбой арены блокирует цикл до успешного повтора.
 Минимум 90% публикаций в блоке. Порог свободного места 5 ГиБ до этапа,
