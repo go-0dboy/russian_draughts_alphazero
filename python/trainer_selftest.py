@@ -230,3 +230,18 @@ if engine.is_file():
         reverse = match(b, a, True)
         assert forward["a_crc"] == reverse["b_crc"]
         assert forward["pentanomial"] == reverse["pentanomial"][::-1]
+
+        # Simulate a reboot after training, before the v3 arena was committed.
+        interrupted = json.loads(saved)
+        interrupted["pending_pairs"] = 2
+        state.write_text(json.dumps(interrupted))
+        cmd[-1] = "4"
+        subprocess.run(cmd + ["--arena", str(arena)], check=True, env=env, timeout=240)
+        resumed = json.loads(state.read_text())
+        assert resumed["latest"] == 4 and resumed["champion"] == 2
+        assert "pending_pairs" not in resumed
+        assert (root / "auto-test/v000003/arena.json").is_file()
+        print("pending arena recovered, champion retained, learner advanced to v4")
+
+from test_arena_control import test_control
+test_control()
