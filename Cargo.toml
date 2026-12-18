@@ -1,6 +1,6 @@
 [package]
 name = "russian_draughts_engine"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2021"
 rust-version = "1.70"
 license = "MIT"

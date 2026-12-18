@@ -1,5 +1,27 @@
-# Russian Draughts AlphaZero v0.23.0 (experimental)
+# Russian Draughts AlphaZero v0.24.0 (experimental)
 
+## v0.24 — парная арена с двумя сервисами Torch
+
+nn_match без AZ_TORCH_DEVICE по-прежнему использует Rust CPU.
+При AZ_TORCH_DEVICE=cuda или cpu каждая модель получает отдельный процесс
+Torch с собственными весами и очередью. До 32 параллельных пар.
+Параметр AZ_TORCH_BATCH задаёт предел пакета каждой модели (8–256).
+Результат считается только по полным парам. Последняя строка успешного
+запуска — JSON. При отсутствии полных пар процесс возвращает код 1.
+Champion автоматически не меняется. Пример для homeneuron после получения v3:
+
+```bash
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.24 .
+sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+  -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.24 \
+  nn_match /data/auto/v000003/model.rdnn /data/models/candidate_v2.rdnn \
+  800 100 4 20261220 32
+```
+
+Образ 0.24 также содержит auto_train.py. Для обучения нужен доступ на запись.
+Два процесса используют одну GPU. Сравните время с CPU на одинаковых
+моделях и seed. Различия округления могут менять ход партии.
 ## v0.23 — автоматическая смена поколений на одной GPU
 
 Для homeneuron нужны доверенные локальные models/candidate_v2.rdnn,
