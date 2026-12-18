@@ -32,6 +32,9 @@ jobs:
           AZ_TORCH_CODEC=scalar AZ_TORCH_SOFTMAX=scalar cargo run --release --example nn_python_smoke
           AZ_TORCH_CODEC=vector AZ_TORCH_SOFTMAX=scalar AZ_TORCH_PROFILE_EVERY=1 cargo run --release --example nn_python_smoke
           cargo run --release --example nn_python_smoke
+          AZ_TORCH_IPC=compact cargo run --release --example nn_python_smoke
+          cargo run --example nn_ipc_fixture > /tmp/nn-ipc.bin
+          python python/test_ipc_state_codec.py --fixture /tmp/nn-ipc.bin
           cargo build --release --example nn_selfplay_shared --example rdz_validate
           status=0
           AZ_TORCH_DEVICE=cpu AZ_TORCH_BATCH=16 timeout 120s target/release/examples/nn_selfplay_shared models/bootstrap_a2_v1.rdnn /tmp/torch-replay 2 16 12 123456 ci-torch 2 1 500 > /tmp/torch-selfplay.log || status=$?

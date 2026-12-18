@@ -7,11 +7,38 @@ use std::thread;
 use std::time::Duration;
 use std::process::{Child, Command, Stdio};
 
+use crate::nn::{encode_compact_state, COMPACT_STATE_BYTES};
 use crate::{encode_state, BatchEvaluationRequest, BatchEvaluator, CacheEpoch,
     EvaluationError, ModelError, ModelHeader, Move, Wdl, NN_INPUT_PLANES, NN_CELLS};
 
 pub const GPU_MAX_BATCH: usize = 256;
 pub const GPU_MAX_CLIENTS: usize = 32;
+
+// Keep dense as a matched control until the P100 experiment is accepted.
+#[derive(Clone, Copy)]
+enum Ipc {
+    Dense,
+    Compact,
+}
+
+impl Ipc {
+    fn from_env() -> Result<Self, ModelError> {
+        match std::env::var("AZ_TORCH_IPC") {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Dense),
+            Ok(value) if value == "dense" => Ok(Self::Dense),
+            Ok(value) if value == "compact" => Ok(Self::Compact),
+            _ => Err(ModelError::ArchitectureMismatch),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self { Self::Dense => "dense", Self::Compact => "compact" }
+    }
+
+    fn magic(self) -> &'static [u8; 4] {
+        match self { Self::Dense => b"AZG1", Self::Compact => b"AZG2" }
+    }
+}
 
 // The caller owns the child, while a single I/O thread owns the pipes. A
 // deadline therefore covers pipe writes, flushes AND reads (including hello).
@@ -26,6 +53,7 @@ pub struct PythonNetwork {
     send: Option<Sender<Exchange>>,
     receive: Receiver<io::Result<Exchange>>,
     timeout: Duration,
+    ipc: Ipc,
     epoch: CacheEpoch,
     packet: Vec<u8>,
     reply: Vec<u8>,
@@ -41,13 +69,13 @@ impl PythonNetwork {
             Err(std::env::VarError::NotPresent) => Duration::from_secs(120),
             Err(_) => return Err(ModelError::Io),
         };
-        Self::spawn_with_timeout(python, script, model, header, device, timeout)
+        Self::spawn_with_timeout(python, script, model, header, device, timeout, Ipc::from_env()?)
     }
 
     fn spawn_with_timeout(python: &str, script: &Path, model: &Path, header: ModelHeader,
-                          device: &str, timeout: Duration) -> Result<Self, ModelError> {
+                          device: &str, timeout: Duration, ipc: Ipc) -> Result<Self, ModelError> {
         let mut child = Command::new(python).arg("-u").arg(script).arg(model)
-            .arg(device).stdin(Stdio::piped()).stdout(Stdio::piped())
+            .arg(device).env("AZ_TORCH_IPC", ipc.name()).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::inherit()).spawn().map_err(|_| ModelError::Io)?;
         let mut input = BufWriter::new(child.stdin.take().expect("piped stdin"));
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -67,12 +95,12 @@ impl PythonNetwork {
             let _ = child.wait();
             return Err(ModelError::Io);
         }
-        let mut net = Self { child, send: Some(send), receive, timeout,
+        let mut net = Self { child, send: Some(send), receive, timeout, ipc,
             epoch: CacheEpoch::for_weights(header.model_family, header.model_version, header.weights_crc32),
             packet: Vec::new(), reply: Vec::new() };
         net.exchange(24).map_err(|_| ModelError::Io)?;
         let hello = &net.reply;
-        if &hello[..4] != b"AZG1"
+        if &hello[..4] != ipc.magic()
             || u64::from_le_bytes(hello[4..12].try_into().unwrap()) != header.model_family
             || u64::from_le_bytes(hello[12..20].try_into().unwrap()) != header.model_version
             || u32::from_le_bytes(hello[20..24].try_into().unwrap()) != header.weights_crc32 {
@@ -135,11 +163,20 @@ impl BatchEvaluator for PythonNetwork {
         self.packet.clear();
         self.packet.extend_from_slice(&(requests.len() as u32).to_le_bytes());
         let mut state = [0f32; NN_INPUT_PLANES * NN_CELLS];
+        let mut compact = [0u8; COMPACT_STATE_BYTES];
         for req in requests {
-            encode_state(&req.state, &mut state);
             self.packet.extend_from_slice(&(req.move_count as u32).to_le_bytes());
             self.packet.push(if req.state.position().side_to_move == crate::Side::White { 0 } else { 1 });
-            for value in state { self.packet.extend_from_slice(&value.to_le_bytes()); }
+            match self.ipc {
+                Ipc::Dense => {
+                    encode_state(&req.state, &mut state);
+                    for value in state { self.packet.extend_from_slice(&value.to_le_bytes()); }
+                }
+                Ipc::Compact => {
+                    encode_compact_state(&req.state, &mut compact);
+                    self.packet.extend_from_slice(&compact);
+                }
+            }
             let start = req.move_offset as usize;
             for mv in &moves[start..start + req.move_count as usize] {
                 self.packet.extend_from_slice(&mv.raw().to_le_bytes());
@@ -205,10 +242,20 @@ mod tests {
         let path = script("while :; do :; done\n");
         let started = Instant::now();
         let result = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
-            header(), "cpu", Duration::from_millis(200));
+            header(), "cpu", Duration::from_millis(200), Ipc::Dense);
         fs::remove_file(path).unwrap();
         assert!(matches!(result, Err(ModelError::Io)));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rejects_wrong_ipc_magic() {
+        let path = script(&format!("printf 'AZG1{}'\nwhile :; do :; done\n",
+            "\\000".repeat(20)));
+        let result = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
+            header(), "cpu", Duration::from_secs(2), Ipc::Compact);
+        fs::remove_file(path).unwrap();
+        assert!(matches!(result, Err(ModelError::ChecksumMismatch)));
     }
 
     #[test]
@@ -216,7 +263,7 @@ mod tests {
         let path = script(&format!("printf 'AZG1{}'\nwhile :; do :; done\n",
             "\\000".repeat(20)));
         let mut network = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
-            header(), "cpu", Duration::from_secs(2)).unwrap();
+            header(), "cpu", Duration::from_secs(2), Ipc::Dense).unwrap();
         fs::remove_file(path).unwrap();
         network.timeout = Duration::from_millis(200);
         let started = Instant::now();
@@ -229,7 +276,7 @@ mod tests {
         let path = script(&format!("printf 'AZG1{}'\nwhile :; do :; done\n",
             "\\000".repeat(20)));
         let mut network = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
-            header(), "cpu", Duration::from_secs(2)).unwrap();
+            header(), "cpu", Duration::from_secs(2), Ipc::Dense).unwrap();
         fs::remove_file(path).unwrap();
         network.timeout = Duration::from_millis(200);
         network.packet.resize(2 * 1024 * 1024, 0);

@@ -185,6 +185,50 @@ fn fill_plane(input: &mut [f32; NN_INPUT_PLANES * NN_CELLS], plane: usize, value
     }
 }
 
+/// Eight scalar planes, kept identical for dense and compact IPC.
+#[inline]
+fn state_scalars(state: &EvaluationState, current_side: Side) -> [f32; 8] {
+    [
+        (state.current_repetitions as f32 / 3.0).min(1.0),
+        (state.reversible_len as f32 / 128.0).min(1.0),
+        (state.material_unchanged_plies as f32 / 60.0).min(1.0),
+        (state.king_only_plies as f32 / 25.0).min(1.0),
+        (state.three_vs_one_moves as f32 / 15.0).min(1.0),
+        (state.big_road_chase_moves as f32 / 5.0).min(1.0),
+        side_relative(state.three_vs_one_side, current_side),
+        side_relative(state.big_road_chaser, current_side),
+    ]
+}
+
+/// AZG2 state payload: 32 canonical bitboards (8 histories x 4 piece
+/// types), then 8 exact FP32 scalar values. The playable mask is implicit.
+/// All fields are little-endian; no Rust struct layout on the wire.
+pub const COMPACT_STATE_BYTES: usize = 160;
+
+pub fn encode_compact_state(state: &EvaluationState, out: &mut [u8; COMPACT_STATE_BYTES]) {
+    out.fill(0);
+    let current = state.position().side_to_move;
+    for h in 0..usize::from(state.history_len).min(NETWORK_HISTORY) {
+        let pos = state.history[h].to_position();
+        let (ours, theirs) = if current == Side::White {
+            (pos.white, pos.black)
+        } else {
+            (pos.black, pos.white)
+        };
+        let boards = [ours & !pos.kings, ours & pos.kings,
+                      theirs & !pos.kings, theirs & pos.kings];
+        for (kind, bits) in boards.into_iter().enumerate() {
+            let canonical = if current == Side::White { bits } else { bits.reverse_bits() };
+            let offset = (h * 4 + kind) * 4;
+            out[offset..offset+4].copy_from_slice(&canonical.to_le_bytes());
+        }
+    }
+    for (i, scalar) in state_scalars(state, current).into_iter().enumerate() {
+        let offset = 128 + i * 4;
+        out[offset..offset+4].copy_from_slice(&scalar.to_le_bytes());
+    }
+}
+
 /// Canonical NN tensor: current player always moves "up" the board. History
 /// planes keep the current player's pieces as `self` in every historical frame.
 pub fn encode_state(
@@ -225,16 +269,7 @@ pub fn encode_state(
         sq += 1;
     }
 
-    let scalars = [
-        (state.current_repetitions as f32 / 3.0).min(1.0),
-        (state.reversible_len as f32 / 128.0).min(1.0),
-        (state.material_unchanged_plies as f32 / 60.0).min(1.0),
-        (state.king_only_plies as f32 / 25.0).min(1.0),
-        (state.three_vs_one_moves as f32 / 15.0).min(1.0),
-        (state.big_road_chase_moves as f32 / 5.0).min(1.0),
-        side_relative(state.three_vs_one_side, current_side),
-        side_relative(state.big_road_chaser, current_side),
-    ];
+    let scalars = state_scalars(state, current_side);
     let mut i = 0usize;
     while i < scalars.len() {
         fill_plane(out, SCALAR_BASE + i, scalars[i]);

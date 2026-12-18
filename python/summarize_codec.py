@@ -29,6 +29,8 @@ def summarize(path):
             row["seed"] = int(config["seed"])
             row["codec"] = config["codec"]
             row["softmax"] = config["softmax"]
+            if "ipc" in config:
+                row["ipc"] = config["ipc"]
             row["profile_every"] = int(config["profile_every"])
         elif line.startswith("AZ_NN_PROFILE "):
             data = json.loads(line.removeprefix("AZ_NN_PROFILE "))
