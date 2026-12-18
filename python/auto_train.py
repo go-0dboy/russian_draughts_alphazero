@@ -209,9 +209,9 @@ def cycle(args, home, env):
                "--replay-window-shards", args.window, "--checkpoint", folder / "train.pt",
                "--export-rdnn", out]
         target = args.architecture
-        for generation, size in args.grow_at:
+        for generation, scheduled_arch in args.grow_at:
             if generation <= v+1:
-                target = size
+                target = scheduled_arch
         cmd += ["--architecture", target]
         cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
         check_space(home, args.reserve)
