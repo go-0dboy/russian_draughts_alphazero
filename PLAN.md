@@ -250,3 +250,19 @@ Rust/RDNN parity and assess actual paired arena/learning per hour.
 На сервере сохранять исходные модели
 и replay read-only для всех benchmarks. Production deploy только после
 проверок: `bash deploy.sh check`, затем `bash deploy.sh run` (v3).
+
+4.1a завершён: 4×64 (346628 параметров) дал 2.179261 loss,
+65.726% WDL accuracy, 9445 train/s, 111890 resident NN/s; контроль 6×64
+2.187451, 64.774%, 7477, 83898. На малом корпусе SE и крупные сети не
+оправдали цену. 4×64 — кандидат, не чемпион. Основные веса 6×64
+сохранены. Отложить SE/8×64/8×96 и более крупные до большего replay.
+
+4.1b: `bash bench_architecture_arena.sh <папка результата 4.1a>`.
+Добавить только 4×64 plain в whitelist RDNN v2 и существующий CPU kernel.
+Экспорт проверенных 3×2 research weights в отдельное семейство;
+полный CPU/CUDA parity, 48 пар/seed на 800 симуляциях (4×64 vs 6×64),
+32 партии selfplay на каждый seed/архитектуру, одинаковые параметры,
+измерение throughput без учёта synthetic resident forward.
+Все модели/replay изолированы. Фиксированный бюджет симуляций сначала;
+равный реальный wall-clock требует отдельного теста. Даже положительный
+результат не заменяет проверку нескольких циклов роста силы на час.

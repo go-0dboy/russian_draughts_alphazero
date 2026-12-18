@@ -335,7 +335,7 @@ def main():
     ap.add_argument("--torch-threads", type=int, default=None, help="main PyTorch CPU threads (default: CUDA 1, CPU unchanged)")
     ap.add_argument("--max-open-shards", type=int, default=32, help="mmap/FD LRU size per Dataset process")
     ap.add_argument("--best-checkpoint", help="best validation checkpoint; default: <checkpoint>.best.pt")
-    ap.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
+    ap.add_argument("--architecture", choices=["auto", "4x64", "6x64", "10x128", "15x128"], default="auto")
     ap.add_argument("--prior-games", type=Path, help="trajectory hashes excluded from validation")
     args = ap.parse_args()
     cuda = str(args.device).startswith("cuda")
@@ -390,7 +390,7 @@ def main():
     elif args.init_rdnn:
         model = network_for_file(args.init_rdnn)
     else:
-        model = RussianDraughtsNet()
+        model = RussianDraughtsNet(blocks=4) if args.architecture == "4x64" else RussianDraughtsNet()
     model.to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     start_epoch = 0

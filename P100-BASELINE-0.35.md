@@ -648,3 +648,66 @@ curves and compute costs, not single final validation number.
 Next: shortlist, implement actual RDNN/Rust parity for selected
 architecture(s), paired arena using equal search and equal wall-clock
 budgets and self-play cycles. No design is champion from screening alone.
+
+### 4.1a result (Tesla P100, 2026-12-18)
+
+Source: `~/az-bench/20261218T201708Z-architecture-41114/summary.json`.
+Replay SHA256 `80d88d774db3e187fd4004f3ebb93f822113be3bb5382104ebffca4c2fffd895`.
+18/18 runs, all 552 optimizer steps and 140595 training samples per run;
+same index SHA256 on each corresponding seed/epoch. 46865 train samples
+(873 shards), 5953 validation samples (111 shards, 4622 nonforced),
+FP32/NCHW, matched seeds 20261236–38. Plain/SE initial losses match
+within 1e-8, consistent with the identity gate (floating-point reduction).
+
+Means of three equal-budget final models (not chosen best validation epoch):
+
+| Architecture | Params | Val loss | WDL CE | WDL acc | Nonforced KL | Nonforced top1 | Brier | Train/s | Resident NN/s | Peak allocated MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 6x64 | 494340 | 2.187451 | .767021 | .647741 | .144058 | .234170 | .450935 | 7477 | 83898 | 131.00 |
+| 4x64 | 346628 | 2.179261 | .759654 | .657260 | .142999 | .235035 | .446743 | 9445 | 111890 | 112.96 |
+| 6x64-SE | 500916 | 2.189920 | .769767 | .648189 | .143702 | .232728 | .452736 | 6198 | 59036 | 155.92 |
+| 8x64 | 642052 | 2.182223 | .762133 | .654124 | .143620 | .236045 | .447967 | 6741 | 67072 | 148.35 |
+| 8x96 | 1401924 | 2.199674 | .779771 | .646453 | .143380 | .235252 | .458528 | 6234 | 36830 | 269.28 |
+| 8x96-SE | 1421220 | 2.186492 | .766675 | .651716 | .143270 | .235612 | .450978 | 4791 | 31825 | 319.26 |
+
+4x64 vs 6x64 final loss difference by seed -0.018247, +0.000137,
+-0.006459; nonforced KL lower in all three seeds. WDL confidence ECE
+worse on average (.02558 vs .01909). No statistical superiority or
+playing-strength claim. 4x64 has 29.88% fewer weights, +26.32% train/s,
++33.36% resident NN/s; no reason to implement SE now. No evidence that
+more capacity cannot help with future larger/more diverse replay.
+Policy remains weak (23–24% top1 among nonforced moves) and requires
+improved targets via stronger selfplay, not classical-engine labels.
+Keep 6x64 production baseline and champion, shortlist 4x64 only;
+defer 8x64, SE and larger architectures until a larger replay.
+
+### 4.1b: compact RDNN and full-engine screen
+
+Add plain 4x64 to RDNN format v2 whitelist via existing specialized kernel,
+same semantic state/move schemas and heads. Default 6x64 unchanged.
+No changes to production weights. Export only the exact six final
+research checkpoints (4x64/6x64 x three seeds) after checking SHA256,
+training budget, sample order and metadata in screen summary. Export
+separate research family RDZEXP01 with unique versions and exact roundtrip;
+the existing production trainer must reject this family as parent. The
+screen checkpoints are not optimizer checkpoints. CPU/CUDA parity on
+32 history positions incl. distinct captures and promotion, batched and
+shared, for each exported model before any match.
+
+```bash
+bash bench_architecture_arena.sh "$HOME/az-bench/20261218T201708Z-architecture-41114"
+```
+
+Build only Rust binary export (existing CUDA runtime image 0.35 mounted
+with matching Python code). 48 paired openings per seed, 800 MCTS
+simulations/ply, both colors, 4 random opening plies, noise disabled in
+arena, 32 workers, 2 inference services (one per model). 32 selfplay
+games/model/seed, 800 simulations, 32 workers and one NN service,
+alternating model order and matched selfplay seeds, fixed optimized
+NN protocol and MCTS storage. Reports aggregate pentanomial, per-seed
+scores, missing-pair worst-case and conservative fixed-test range,
+published positions/s and NN/s. All replay isolated. No production
+checkpoint update. Equals simulation budget, **not** per-move time
+budget. Actual wall-clock speed is measured separately; equal-compute
+learning cycles or time-limited arena to follow, not infer from
+resident throughput alone. Use larger matched tests if inconclusive.
