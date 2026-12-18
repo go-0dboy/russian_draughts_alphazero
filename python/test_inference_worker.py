@@ -21,13 +21,14 @@ def test_worker():
             pass
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        p = BatchProfile(2, "vector", "cpu")
+        p = BatchProfile(2, "vector", "cpu", "segmented")
         for _ in range(2):
             p.begin()
             p.mark("read")
             p.finish(2, 15)
     assert not out.getvalue()
     report = json.loads(err.getvalue().removeprefix("AZ_NN_PROFILE "))
+    assert report["codec"] == "vector" and report["softmax"] == "segmented"
     assert report["positions"] == 4 and report["moves"] == 30
     assert report["request_bytes"] == 2*(4+2*(5+STATE_BYTES)+15*8)
     assert report["reply_bytes"] == 2*4*(6+15)

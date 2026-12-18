@@ -31,6 +31,7 @@ jobs:
           python python/check_network.py /tmp/nn.txt
           AZ_TORCH_CODEC=scalar cargo run --release --example nn_python_smoke
           AZ_TORCH_CODEC=vector AZ_TORCH_PROFILE_EVERY=1 cargo run --release --example nn_python_smoke
+          AZ_TORCH_CODEC=vector AZ_TORCH_SOFTMAX=segmented cargo run --release --example nn_python_smoke
           cargo build --release --example nn_selfplay_shared --example rdz_validate
           status=0
           AZ_TORCH_DEVICE=cpu AZ_TORCH_BATCH=16 timeout 120s target/release/examples/nn_selfplay_shared models/bootstrap_a2_v1.rdnn /tmp/torch-replay 2 16 12 123456 ci-torch 2 1 500 > /tmp/torch-selfplay.log || status=$?
@@ -39,6 +40,7 @@ jobs:
           python -c 'import json; d=json.loads(open("/tmp/torch-selfplay.log").read().splitlines()[-1]); assert d["errors"] == 0 and d["truncated"] == 2 and d["published"] == 0, d'
           cd python
           python test_inference_codec.py
+          python test_policy_normalization.py
           python test_inference_worker.py
           python test_process_guard.py
           python test_data_guards.py

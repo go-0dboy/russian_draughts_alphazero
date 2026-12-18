@@ -24,7 +24,13 @@ def summarize(path):
     stage = {}
     coverage = dict(batches=0, positions=0, moves=0, request_bytes=0, reply_bytes=0)
     for line in path.read_text().splitlines():
-        if line.startswith("AZ_NN_PROFILE "):
+        if line.startswith("AZ_BENCH_CONFIG "):
+            config = dict(item.split("=", 1) for item in line.split()[1:])
+            row["seed"] = int(config["seed"])
+            row["codec"] = config["codec"]
+            row["softmax"] = config["softmax"]
+            row["profile_every"] = int(config["profile_every"])
+        elif line.startswith("AZ_NN_PROFILE "):
             data = json.loads(line.removeprefix("AZ_NN_PROFILE "))
             for key in coverage:
                 coverage[key] += data[key]
