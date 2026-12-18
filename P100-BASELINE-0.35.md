@@ -444,3 +444,46 @@ Do not reduce node/edge/policy capacity from observed maxima alone:
 rare positions and larger simulation budgets can need more space.
 Next experiment: training loader/compute profiling, then measured
 replay optimization (2.5), not further storage tuning.
+
+## Эксперимент 2.5a: загрузка replay и обучение
+
+Профилируем фактические градиентные шаги FP32 на frozen candidate_v2,
+а не только inference. Используем существующий Rust legal validator,
+CRC/semantic preflight, стабильное game-level разделение 90/10,
+неизменяемый replay window. Для каждого seed один набор индексов без
+replacement, одинаковый во всех режимах, с одинаковой начальной
+моделью и свежим AdamW. No promotion/export/checkpoint.
+
+| Codec | DataLoader workers |
+|---|---:|
+| scalar reference | 0 |
+| vector batch planes | 0 |
+| scalar reference | 4 |
+| vector batch planes | 4 |
+
+Batch 256, warmup 4, timed 64, seeds 20261230–32. Векторный путь
+откладывает построение state до collate, восстанавливает все 41 planes
+через NumPy bit operations над batch; move decoder и ragged policy
+сохраняются. CPU synthetic exact parity включая градиенты,
+реальный replay smoke (все четыре режима) в CI; real data tensor
+parity первых двух batches каждого seed на сервере. Тренировка
+использует оригинальные loss/gradient clipping/optimizer/metrics;
+production train.py не переключён на новый путь.
+
+Отчёт: samples/s, wall seconds, loader wait, training step,
+startup/warmup, peak CUDA allocated/reserved, loss, хеш sampling order,
+model/replay identity. Стадии перекрываются при workers>0, поэтому
+loader wait не равен суммарному CPU времени декодирования. GPU floating
+point training может быть недетерминированным; exact parity проверяется
+на входных тензорах и CPU, а не бит-в-бит по итоговым CUDA весам.
+
+```bash
+AZ_BENCH_SEED=20261230 AZ_TRAIN_REPEATS=3 bash bench_training.sh
+```
+
+По умолчанию read-only ~/az-training/replay/run_gen001; при необходимости
+AZ_TRAIN_REPLAY указывает на другой завершённый **training** replay
+(не az-bench). Если train sample count недостаточен, снизить
+AZ_TRAIN_STEPS. Образ draughts-selfplay:0.35 переиспользуется,
+новые Python modules монтируются read-only; GPU monitor и summary
+лежат исключительно в ~/az-bench. Никакая модель не публикуется.

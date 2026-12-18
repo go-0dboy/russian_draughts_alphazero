@@ -302,6 +302,29 @@ if engine.is_file():
         assert all(r["training"]["positions_sec"] > 0 and r["inference"]["positions_sec"] > 0 for r in rows)
         print("architecture sizes", [r["parameters"] for r in rows])
 
+        # Real immutable replay: identical sampled batch order and train-step
+        # inputs across scalar, vector, and worker-prefetch modes.
+        from types import SimpleNamespace
+        from bench_training import run, assert_batch_parity
+        from train import expand_inputs, shard_info
+        replay_info = shard_info(expand_inputs([str(root/"replay/run_gen001")]), 0, 0)
+        bench_args = SimpleNamespace(device="cpu", batch_size=2, model=b, steps=1, warmup=1)
+        bench_indices = [0, 1, 2, 3]
+        assert_batch_parity(replay_info, bench_indices, 2)
+        old_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            bench_rows = [run(bench_args, replay_info, bench_indices, codec, workers, 42)
+                          for codec, workers in (("scalar",0),("vector",0),("scalar",1),("vector",1))]
+        finally:
+            torch.set_num_threads(old_threads)
+        assert len({r["indices_sha256"] for r in bench_rows}) == 1
+        assert all(r["samples"] == 2 and r["samples_sec"] > 0 for r in bench_rows)
+        for key in ("value_loss", "policy_loss"):
+            assert all(math.isclose(r[key], bench_rows[0][key], abs_tol=1e-7, rel_tol=1e-7)
+                       for r in bench_rows), bench_rows
+        print("real replay training benchmark parity OK")
+
 from test_arena_control import test_control
 test_control()
 

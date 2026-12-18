@@ -127,6 +127,17 @@ policy capacity только при наличии доказанной необ
 Переходим к 2.5: измерение загрузчика replay и полного training step
 на одинаковых выборках; затем паритет оптимизации и throughput.
 
+2.5a: изолированный training benchmark на зафиксированном replay и
+candidate_v2. Scalar planes vs векторная пакетная сборка 41 planes;
+0 vs 4 DataLoader workers. Одинаковый split, seed, порядок samples,
+FP32, batch 256, AdamW, clipping и loss. 4 warmup + 64 timed steps,
+3 matched seeds; замер loader wait, training step, throughput, VRAM,
+startup и loss. CPU exact state/collate/gradient и реальный
+replay smoke, на сервере также parity первых двух batches каждого seed.
+Скрипт bench_training.sh, итог summary.json; не сохраняет модели.
+Выбирать по полному training throughput, не только синтетическому
+decode. До измерения production trainer использует старый путь.
+
 | Очередь | Эксперимент | Критерий |
 |---|---|---|
 | 2.1 | Batch 128/256, 16/24/32 self-play workers; время IPC, кодирования, NN, очереди, CPU search | Измерить 64-игровой блок, затем повтор ≥3 раз с разными фиксированными seed; выбрать по positions/hour, а не синтетической скорости |

@@ -47,6 +47,19 @@ def _side_relative(code: int, current_side: int) -> float:
     return 0.0
 
 
+def _state_scalars(sample: RawSample, current_side: int):
+    return (
+        min(sample.current_repetitions / 3.0, 1.0),
+        min(sample.reversible_len / 128.0, 1.0),
+        min(sample.material_unchanged_plies / 60.0, 1.0),
+        min(sample.king_only_plies / 25.0, 1.0),
+        min(sample.three_vs_one_moves / 15.0, 1.0),
+        min(sample.big_road_chase_moves / 5.0, 1.0),
+        _side_relative(sample.three_vs_one_side, current_side),
+        _side_relative(sample.big_road_chaser, current_side),
+    )
+
+
 def encode_state(sample: RawSample) -> torch.Tensor:
     x = torch.zeros((41, 8, 8), dtype=torch.float32)
     if sample.history_len == 0:
@@ -67,16 +80,7 @@ def encode_state(sample: RawSample) -> torch.Tensor:
                 x[h * 4 + kind, cell // 8, cell % 8] = 1.0
     for cell in PLAYABLE_CELLS:
         x[32, int(cell) // 8, int(cell) % 8] = 1.0
-    scalars = (
-        min(sample.current_repetitions / 3.0, 1.0),
-        min(sample.reversible_len / 128.0, 1.0),
-        min(sample.material_unchanged_plies / 60.0, 1.0),
-        min(sample.king_only_plies / 25.0, 1.0),
-        min(sample.three_vs_one_moves / 15.0, 1.0),
-        min(sample.big_road_chase_moves / 5.0, 1.0),
-        _side_relative(sample.three_vs_one_side, current_side),
-        _side_relative(sample.big_road_chaser, current_side),
-    )
+    scalars = _state_scalars(sample, current_side)
     for i, v in enumerate(scalars):
         x[33 + i].fill_(float(v))
     return x
@@ -84,9 +88,39 @@ def encode_state(sample: RawSample) -> torch.Tensor:
 
 
 
-def _training_item(shard: TrainingShard, sample_index: int):
+def encode_states_vector(samples) -> torch.Tensor:
+    """Experimental batch plane construction; exact FP32 scalar semantics."""
+    n = len(samples)
+    boards = np.zeros((n, 8, 4), dtype=np.uint32)
+    sides = np.zeros(n, dtype=np.bool_)
+    valid = np.zeros(n, dtype=np.bool_)
+    scalars = np.zeros((n, 8), dtype=np.float32)
+    for i, sample in enumerate(samples):
+        if sample.history_len == 0:
+            continue
+        valid[i] = True
+        _, _, _, side = _decode_position_key(sample.history[0])
+        sides[i] = bool(side)
+        scalars[i] = _state_scalars(sample, side)
+        for h in range(min(sample.history_len, 8)):
+            white, black, kings, _ = _decode_position_key(sample.history[h])
+            own, opp = (white, black) if side == 0 else (black, white)
+            boards[i, h] = (own & ~kings, own & kings, opp & ~kings, opp & kings)
+    # Reverse square order for the current black side, including old history.
+    shifts = np.arange(32, dtype=np.uint32)
+    shifts = np.where(sides[:, None], shifts[::-1], shifts)
+    bits = (boards.reshape(n, 32, 1) >> shifts[:, None, :]) & np.uint32(1)
+    states = np.zeros((n, 41, 64), dtype=np.float32)
+    states[:, :32, PLAYABLE_CELLS] = bits
+    states[:, 32, PLAYABLE_CELLS] = 1.0
+    states[:, 33:] = scalars[:, :, None]
+    states[~valid] = 0.0
+    return torch.from_numpy(states.reshape(n, 41, 8, 8))
+
+
+def _training_item(shard: TrainingShard, sample_index: int, defer_state: bool = False):
     s = shard.raw_sample(sample_index)
-    state = encode_state(s)
+    state = s if defer_state else encode_state(s)
     _, _, _, current_side = _decode_position_key(s.history[0])
     policies = shard.policies_for(s)
     moves = [decode_move(p.move, current_side) for p in policies]
@@ -135,12 +169,14 @@ class MixedReplayDataset(torch.utils.data.Dataset):
         require_final_value: bool = True,
         max_open_shards: int = 32,
         prevalidated: bool = False,
+        batch_state: bool = False,
     ):
         if max_open_shards <= 0:
             raise ValueError("max_open_shards must be positive")
         self.require_final_value = require_final_value
         self.max_open_shards = int(max_open_shards)
         self.prevalidated = bool(prevalidated)
+        self.batch_state = bool(batch_state)
         self.paths: list[Path] = []
         self.indices: list[tuple[int, int]] = []
         self.ends = []
@@ -229,11 +265,20 @@ class MixedReplayDataset(torch.utils.data.Dataset):
             sample_id = item - (self.ends[shard_id-1] if shard_id else 0)
         else:
             shard_id, sample_id = self.indices[item]
-        return _training_item(self._get_shard(shard_id), sample_id)
+        return _training_item(self._get_shard(shard_id), sample_id, self.batch_state)
 
 
 def collate_training(batch):
     states = torch.stack([b["state"] for b in batch], dim=0)
+    return _collate_training(batch, states)
+
+
+def collate_training_vector(batch):
+    states = encode_states_vector([b["state"] for b in batch])
+    return _collate_training(batch, states)
+
+
+def _collate_training(batch, states):
     values = torch.tensor([b["value"] for b in batch], dtype=torch.long)
     owners, from_sq, to_sq, capmasks, metas, visits = [], [], [], [], [], []
     ranges = []
