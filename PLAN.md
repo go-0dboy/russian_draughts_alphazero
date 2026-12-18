@@ -110,6 +110,22 @@ reference. CUDA compact использует device expansion по умолча�
 реальную память и одинаковый budget; не отключать транспозиции без
 отдельного доказательства. Более крупные сети повторно проверить после
 основной оптимизации.
+2.2a: matched 2x2 TT buckets 16384/1024, eval buckets 8192/32768,
+policy 524288 и node/edge capacities фиксированы. Lifetime counters
+evictions, capacity clears, highwater, fixed bytes + Rust RSS.
+Deterministic CPU root parity 800 sims, 4 roots; CUDA parity и три
+matched seed. Скрипт `bench_storage.sh`. Уменьшать арены и менять
+policy capacity только при наличии доказанной необходимости.
+
+2.2a завершён: 768/768 published; control 66.186 replay/s, smalltt
+67.654 (+2.22%, RSS 495.78 -> 360.56 MiB), largecache 67.356, both
+67.819. Eval hit ~52% во всех режимах, NN/replay ~341; largecache
+не принимаем. TT hits ~0.01%; smalltt доступен явно при 800 simulations,
+но общий default не меняем без воспроизводимого ускорения и проверки
+силы. Policy resets 0; peaks 800 nodes/9819 edges/325851 policy values.
+Диагностику и параметры принимаем, дальнейшее уменьшение арен отложено.
+Переходим к 2.5: измерение загрузчика replay и полного training step
+на одинаковых выборках; затем паритет оптимизации и throughput.
 
 | Очередь | Эксперимент | Критерий |
 |---|---|---|

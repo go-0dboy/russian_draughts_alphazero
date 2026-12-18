@@ -1,0 +1,12 @@
+# Test and export Rust binaries; no CUDA/PyTorch image rebuild.
+FROM rust:1.85-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml .
+COPY src/ src/
+COPY examples/ examples/
+RUN cargo test --example nn_selfplay_shared storage_capacity_guards_and_parity
+RUN cargo build --release --example nn_selfplay_shared --example nn_python_smoke --example nn_ipc_fixture
+FROM scratch
+COPY --from=build /src/target/release/examples/nn_selfplay_shared /nn_selfplay_shared
+COPY --from=build /src/target/release/examples/nn_python_smoke /nn_python_smoke
+COPY --from=build /src/target/release/examples/nn_ipc_fixture /nn_ipc_fixture

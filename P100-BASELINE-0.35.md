@@ -357,3 +357,90 @@ Device profile forward 32.889 с (64.26% измеренного времени).
 ориентировочно +119.80%. Переходим к 2.2: размеры TT / NN cache и
 арен, строгий benchmark с hit/miss и памятью. Не менять PUCT, noise,
 temperature, adjudication, формат replay или веса.
+
+## Эксперимент 2.2a: объём TT и NN-кэша
+
+Только размеры caller-owned storage меняются. Текущий TT 16384 buckets
+(65536 entries) при 800 simulations/поз. и исторически очень низкой доле
+попаданий. Проверяем 1024 buckets (4096 entries, 16x меньше);
+не отключаем транспозиции, exact SearchKey, graph generation и
+обработку циклов сохраняем. NN cache 8192 vs 32768 buckets, 4x больше,
+может снизить вытеснения и фактические NN-оценки на позицию.
+Policy arena фиксирована 524288 f32 во всех режимах, пока не измерим
+capacity resets; node/edge capacities 32768/262144 неизменны.
+
+| Режим | TT buckets | Eval buckets | Policy values |
+|---|---:|---:|---:|
+| control | 16384 | 8192 | 524288 |
+| smalltt | 1024 | 8192 | 524288 |
+| largecache | 16384 | 32768 | 524288 |
+| both | 1024 | 32768 | 524288 |
+
+Добавлены validated environment AZ_MCTS_TT_BUCKETS,
+AZ_MCTS_EVAL_BUCKETS, AZ_MCTS_POLICY_VALUES, новые размеры сохраняются
+в worker/run.meta (не продолжать прежний run после смены storage).
+Умолчания старые. Новая lifetime диагностика не влияет на решение:
+TT/NN replacements, policy-capacity resets, пики заполнения node/edge/
+policy arena (max per worker), фиксированные байты 5 буферов на worker,
+Linux VmHWM Rust процесса (не Python child), плюс существующие hit/miss,
+searches/simulations/root visits и stats_games. Counters lifetime
+включают все попытки; hit/miss из SelfPlayResult могут не включать
+adjudication/technical failures. Не сравнивать необработанные totals
+без учёта числа replay/симуляций.
+
+CPU deterministic guard: 800 симуляций, UniformEvaluator, 4 последовательно
+сыгранных root, проверка decision, root value и каждого root edge
+(mv, prior, visits, value_sum) на всех 4 режимах. Не доказательство
+силы, проверка отсутствия регрессии контролируемого случая.
+Проверить также Rust perft, tests, CUDA exact input и network parity.
+
+Три matched seed 20261227–29, 64 games, 32x256, 800 MCTS; фиксированы
+candidate_v2, policy, GPU expand, IPC, temperatures, PUCT. Сравнение
+replay/s, NN-оценок на replay-позицию, hit rates, evictions, RSS,
+capacity errors, доля публикаций. Не принимать снижение TT, если
+теряется существенная доля полезных hits или детерминированная проверка
+не проходит. При необходимости отдельный тест силы. Уменьшение
+node/edge arena или изменение policy capacity — следующий эксперимент
+только при наличии измеренного основания.
+
+```bash
+AZ_BENCH_SEED=20261227 AZ_STORAGE_REPEATS=3 bash bench_storage.sh
+```
+
+Dockerfile.storage экспортирует только Rust binaries после
+deterministic guard; существующий CUDA образ монтируется read-only
+overlay. Без пересборки PyTorch/CUDA. По умолчанию 12 unprofiled
+блоков — все необходимые storage counters уже есть;
+AZ_STORAGE_PROFILE_EVERY=500 добавляет отдельно профилируемые блоки.
+
+### Результаты 2.2a (18.12.2026, P100)
+
+Все 768/768 партий опубликованы, ошибок, truncation и adjudication нет.
+Агрегаты по трём matched seeds (total positions / total elapsed):
+
+| Mode | Replay | Seconds | Replay/s | NN/replay | Eval hit % | Eval evictions | Peak Rust RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| control | 12458 | 188.226 | 66.186 | 340.806 | 52.200 | 479582 | 495.78 |
+| smalltt | 12509 | 184.896 | 67.654 | 341.633 | 52.101 | 489322 | 360.56 |
+| largecache | 12500 | 185.581 | 67.356 | 341.346 | 52.130 | 11374 | 759.83 |
+| both | 12523 | 184.653 | 67.819 | 341.689 | 52.116 | 11397 | 624.92 |
+
+Smalltt +2.22% replay/s, -27.27% peak Rust RSS; per-seed replay/s
+65.21/70.84/63.18 control vs 70.19/71.16/62.26 smalltt.
+TT hits 891 vs 885 (~0.01%), replacements 0 vs 15911.
+Largecache ~42x fewer evictions, but hit rate and NN/replay do not
+improve, RSS +53.26%; both +2.47% replay/s and +26.05% RSS, not warranted.
+No policy-capacity resets in any run. Maximum nodes 800, edges 9819,
+policy values 325851 (of 524288).
+
+Decision: merge configuration/telemetry and guarded benchmark. Keep
+16384/8192/524288 as general defaults: the modest speed difference is
+not consistent across seeds; shrinking a TT can change graph sharing
+and these timing data do not establish equal strength. For explicit
+800-simulation memory-constrained runs, use AZ_MCTS_TT_BUCKETS=1024;
+repeat strength/capacity checks before changing defaults or using it
+at a different budget. No benefit demonstrated from larger NN cache.
+Do not reduce node/edge/policy capacity from observed maxima alone:
+rare positions and larger simulation budgets can need more space.
+Next experiment: training loader/compute profiling, then measured
+replay optimization (2.5), not further storage tuning.
