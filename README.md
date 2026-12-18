@@ -1,5 +1,52 @@
-# Русские шашки AlphaZero 0.31.0
+# Русские шашки AlphaZero 0.32.0
 
+## 0.32 — аудит нейросети и тест P100
+
+Рабочая модель RDNN остаётся 6×64. Автоцикл использует прежний каталог
+auto31. Варианты 10×128 и 15×128 доступны только в PyTorch для замеров.
+Запись и чтение RDNN для них запрещены до реализации соответствующего Rust
+backend. Веса и состояние оптимизатора производственного запуска не меняются.
+
+| Блоки × каналы | Параметры | Вход Policy |
+|---|---:|---:|
+| 6×64 | 494 340 | 360 |
+| 10×128 | 3 047 044 | 616 |
+| 15×128 | 4 522 884 | 616 |
+
+41 плоскость — восемь позиций по четыре маски (свои и чужие простые и
+дамки), игровая область и восемь признаков повторений и счётчиков ничьих.
+Для чёрных доска поворачивается на 180°. Полная история повторений за
+пределами окна сети недоступна. Правила и заявления проверяет Game.
+Обязательное взятие задаёт генератор легальных действий. Отдельных
+плоскостей угроз или обязательного взятия нет. Польза таких признаков
+требует сравнения на независимых позициях.
+
+Policy получает четыре вектора признаков (позиция, начало, конец, среднее
+по жертвам), две маски клеток начала и конца, маску взятия и восемь чисел
+метаданных. Разные маски при одинаковых концах различимы. Порядок прыжков
+при одинаковом результате отдельно не кодируется. Тесты проверяют дамку
+c3 с двумя взятиями по три фигуры до e1, поворот цветов и превращение
+простой с продолжением удара. Value усредняет признаки 32 игровых клеток
+и выдаёт три логита WDL. Размер скрытого слоя обеих голов фиксирован (64).
+Это изолирует влияние размера остаточной сети. Достаточность усреднения
+для тактических позиций пока не установлена.
+
+После сборки образа 0.32 из раздела запуска на P100
+
+```bash
+sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.32 \
+  python python/architecture_bench.py /data/replay/run_gen001 \
+  --batch 256 --warmup 5 --steps 50 | tee "$HOME/az-arch-256.jsonl"
+```
+
+Сравнивайте строки с одинаковым batch_sha256. Используются первые N
+завершённых позиций из отсортированных файлов. Данные уже в памяти устройства.
+FP32, случайная инициализация с seed 42, без загрузки обученной сети.
+inference включает WDL и логиты ходов, training — обе функции потерь,
+обратный проход и AdamW. peak_allocated_bytes — пик памяти тензоров PyTorch
+по фазам. При нехватке памяти повторите все три измерения с меньшим batch.
+Тест не измеряет MCTS, загрузку данных, качество обучения или силу игры.
 ## 0.31 — проверка поиска и целей обучения
 
 Сверка с [Silver et al., Configuration, стр. 19](https://storage.googleapis.com/deepmind-media/DeepMind.com/Blog/alphazero-shedding-new-light-on-chess-shogi-and-go/alphazero_preprint.pdf).
@@ -150,14 +197,14 @@ replay/run_gen001 в том же корне. Сохраните резервну
 тестовой директории. Старая сессия auto/ не импортируется.
 
 ```bash
-sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.31 .
-sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.31
+sudo docker build -f Dockerfile.selfplay -t draughts-selfplay:0.32 .
+sudo docker run --rm --gpus all -e AZ_TORCH_DEVICE=cuda draughts-selfplay:0.32
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
-  -v "$HOME/az-training:/data" draughts-selfplay:0.31 \
+  -v "$HOME/az-training:/data" draughts-selfplay:0.32 \
   python -u python/auto_train.py /data --until 3
 sudo docker run --rm --gpus all --user "$(id -u):$(id -g)" \
   -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=128 \
-  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.31 \
+  -v "$HOME/az-training:/data:ro" draughts-selfplay:0.32 \
   nn_match /data/auto31/v000003/model.rdnn /data/models/candidate_v2.rdnn 800 100 4 20261220 32
 ```
 
