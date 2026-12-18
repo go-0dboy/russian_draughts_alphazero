@@ -1,4 +1,6 @@
-# Russian Draughts AlphaZero v0.20.0
+# Russian Draughts AlphaZero v0.21.0 (experimental)
+
+[GPU Self-play и результаты P100](P100_SELFPLAY.md).
 
 [Проверки, перенос данных и запуск на Tesla P100](SERVER.md). Ниже сохранена история предыдущих версий.
 

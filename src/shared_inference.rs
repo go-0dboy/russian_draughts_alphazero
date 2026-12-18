@@ -1,8 +1,7 @@
-//! Shared CPU inference service for multi-game self-play.
+//! Shared batched inference service for multi-game self-play.
 //!
 //! Each MCTS game owns its own search state, but games may submit neural
-//! evaluation batches to shared CPU services. The service coalesces requests
-//! up to the fixed NN batch width without sharing MCTS arenas or visits.
+//! evaluation batches to CPU or Python services without sharing MCTS arenas or visits.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -12,6 +11,8 @@ use std::time::{Duration, Instant};
 use crate::mcts::{BatchEvaluationRequest, BatchEvaluator, CacheEpoch, EvaluationError, Wdl};
 use crate::nn::{CpuBackendKind, CpuNetwork, ModelError, ModelHeader, NN_CPU_BATCH, NN_WEIGHT_COUNT};
 use crate::{Move, DEFAULT_MOVE_BUFFER_CAPACITY};
+use crate::python_inference::{PythonNetwork, GPU_MAX_BATCH, GPU_MAX_CLIENTS};
+use std::path::Path;
 
 pub const SHARED_MAX_CLIENTS: usize = 8;
 pub const SHARED_MAX_MOVES: usize = NN_CPU_BATCH * DEFAULT_MOVE_BUFFER_CAPACITY;
@@ -30,15 +31,22 @@ impl Default for SharedInferenceConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedInferenceStats {
     pub backend_batches: u64,
     pub evaluations: u64,
     pub client_calls: u64,
     pub client_wait_nanos: u64,
     pub compute_nanos: u64,
-    /// Index 1..=NN_CPU_BATCH stores the number of backend batches of that size.
-    pub batch_histogram: [u64; NN_CPU_BATCH + 1],
+    /// Index is actual backend batch size (CPU or GPU).
+    pub batch_histogram: [u64; GPU_MAX_BATCH + 1],
+}
+
+impl Default for SharedInferenceStats {
+    fn default() -> Self {
+        Self { backend_batches: 0, evaluations: 0, client_calls: 0,
+            client_wait_nanos: 0, compute_nanos: 0, batch_histogram: [0; GPU_MAX_BATCH+1] }
+    }
 }
 
 impl SharedInferenceStats {
@@ -113,16 +121,16 @@ impl Slot {
 
 struct State {
     shutdown: bool,
-    slots: [Slot; SHARED_MAX_CLIENTS],
+    slots: Vec<Slot>,
     stats: SharedInferenceStats,
     next_slot: usize,
 }
 
 impl State {
-    fn new() -> Self {
+    fn new(clients: usize) -> Self {
         Self {
             shutdown: false,
-            slots: std::array::from_fn(|_| Slot::new()),
+            slots: (0..clients).map(|_| Slot::new()).collect(),
             stats: SharedInferenceStats::default(),
             next_slot: 0,
         }
@@ -153,7 +161,8 @@ struct SharedInner {
     state: Mutex<State>,
     cv: Condvar,
     epoch: CacheEpoch,
-    backend: CpuBackendKind,
+    backend: &'static str,
+    clients: usize,
 }
 
 #[inline]
@@ -192,11 +201,34 @@ impl SharedInferenceHub {
             return Err(ModelError::ArchitectureMismatch);
         }
         let epoch = CacheEpoch::new(header.model_family, header.model_version);
+        Self::spawn_service(epoch, backend.name(), SHARED_MAX_CLIENTS, NN_CPU_BATCH,
+            config, move |inner| {
+                let mut net = CpuNetwork::new_with_backend(&weights, header, backend).map_err(|_| ())?;
+                service_loop(inner, &mut net, NN_CPU_BATCH, config)
+            })
+    }
+
+    pub fn spawn_python(python: &str, script: &Path, model: &Path, header: ModelHeader,
+                        device: &str, clients: usize, batch: usize,
+                        config: SharedInferenceConfig) -> Result<Self, ModelError> {
+        if clients == 0 || clients > GPU_MAX_CLIENTS || batch == 0 || batch > GPU_MAX_BATCH {
+            return Err(ModelError::CapacityExceeded);
+        }
+        let mut net = PythonNetwork::spawn(python, script, model, header, device)?;
+        let name = if device == "cuda" { "torch-cuda" } else { "torch-cpu" };
+        Self::spawn_service(net.cache_epoch(), name, clients, batch, config,
+            move |inner| service_loop(inner, &mut net, batch, config))
+    }
+
+    fn spawn_service<F>(epoch: CacheEpoch, backend: &'static str, clients: usize,
+                        _batch: usize, _config: SharedInferenceConfig, run: F) -> Result<Self, ModelError>
+    where F: FnOnce(Arc<SharedInner>) -> Result<(), ()> + Send + 'static {
         let inner = Arc::new(SharedInner {
-            state: Mutex::new(State::new()),
+            state: Mutex::new(State::new(clients)),
             cv: Condvar::new(),
             epoch,
             backend,
+            clients,
         });
         let service_inner = Arc::clone(&inner);
         let failure_inner = Arc::clone(&inner);
@@ -204,7 +236,7 @@ impl SharedInferenceHub {
             .name("rdz-nn-service".to_string())
             .spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
-                    service_loop(service_inner, weights, header, backend, config)
+                    run(service_inner)
                 }));
                 match result {
                     Ok(Ok(())) => {}
@@ -219,7 +251,7 @@ impl SharedInferenceHub {
     }
 
     pub fn client(&self, slot: usize) -> Option<SharedInferenceClient> {
-        if slot >= SHARED_MAX_CLIENTS {
+        if slot >= self.inner.clients {
             return None;
         }
         Some(SharedInferenceClient {
@@ -229,7 +261,7 @@ impl SharedInferenceHub {
     }
 
     pub fn backend_name(&self) -> &'static str {
-        self.inner.backend.name()
+        self.inner.backend
     }
 
     pub fn stats(&self) -> SharedInferenceStats {
@@ -274,6 +306,14 @@ impl BatchEvaluator for SharedInferenceClient {
             return Err(EvaluationError::InvalidOutput);
         }
 
+        let mut end = 0usize;
+        for req in requests {
+            if req.move_offset as usize != end || req.move_count as usize > DEFAULT_MOVE_BUFFER_CAPACITY {
+                return Err(EvaluationError::InvalidOutput);
+            }
+            end += req.move_count as usize;
+        }
+        if end != legal_moves.len() { return Err(EvaluationError::InvalidOutput); }
         let wait_started = Instant::now();
         let mut guard = lock_state(&self.inner);
         if guard.shutdown {
@@ -355,20 +395,20 @@ impl BatchEvaluator for SharedInferenceClient {
 
 fn service_loop(
     inner: Arc<SharedInner>,
-    weights: Vec<f32>,
-    header: ModelHeader,
-    backend: CpuBackendKind,
+    network: &mut impl BatchEvaluator,
+    batch: usize,
     config: SharedInferenceConfig,
 ) -> Result<(), ()> {
-    let mut network = CpuNetwork::new_with_backend(&weights, header, backend).map_err(|_| ())?;
-    let mut merged_requests = [BatchEvaluationRequest::EMPTY; NN_CPU_BATCH];
-    let mut merged_moves = [Move::EMPTY; SHARED_MAX_MOVES];
-    let mut merged_priors = [0.0f32; SHARED_MAX_MOVES];
-    let mut merged_wdls = [Wdl::DRAW; NN_CPU_BATCH];
-    let mut map_slot = [0usize; NN_CPU_BATCH];
-    let mut map_request = [0usize; NN_CPU_BATCH];
-    let mut map_move_start = [0usize; NN_CPU_BATCH];
-    let mut map_move_count = [0usize; NN_CPU_BATCH];
+    let max_moves = batch * DEFAULT_MOVE_BUFFER_CAPACITY;
+    let clients = inner.clients;
+    let mut merged_requests = vec![BatchEvaluationRequest::EMPTY; batch];
+    let mut merged_moves = vec![Move::EMPTY; max_moves];
+    let mut merged_priors = vec![0.0f32; max_moves];
+    let mut merged_wdls = vec![Wdl::DRAW; batch];
+    let mut map_slot = vec![0usize; batch];
+    let mut map_request = vec![0usize; batch];
+    let mut map_move_start = vec![0usize; batch];
+    let mut map_move_count = vec![0usize; batch];
 
     loop {
         let mut guard = lock_state(&inner);
@@ -382,9 +422,9 @@ fn service_loop(
             return Ok(());
         }
 
-        if config.coalesce_micros != 0 && guard.pending_requests() < NN_CPU_BATCH {
+        if config.coalesce_micros != 0 && guard.pending_requests() < batch {
             let deadline = Instant::now() + Duration::from_micros(config.coalesce_micros);
-            while !guard.shutdown && guard.pending_requests() < NN_CPU_BATCH {
+            while !guard.shutdown && guard.pending_requests() < batch {
                 let now = Instant::now();
                 if now >= deadline {
                     break;
@@ -414,8 +454,8 @@ fn service_loop(
         loop {
             let mut progressed = false;
             let mut offset = 0usize;
-            while offset < SHARED_MAX_CLIENTS && req_len < NN_CPU_BATCH {
-                let slot_index = (start_slot + offset) % SHARED_MAX_CLIENTS;
+            while offset < clients && req_len < batch {
+                let slot_index = (start_slot + offset) % clients;
                 let slot = &mut guard.slots[slot_index];
                 if (slot.state == SlotState::Pending || slot.state == SlotState::Processing)
                     && slot.processed_requests < slot.request_count
@@ -426,7 +466,7 @@ fn service_loop(
                     let local_start = req.move_offset as usize;
                     let local_count = req.move_count as usize;
                     if local_start + local_count > slot.move_count
-                        || move_len + local_count > SHARED_MAX_MOVES
+                        || move_len + local_count > max_moves
                     {
                         slot.error = Some(EvaluationError::InvalidOutput);
                         slot.state = SlotState::Failed;
@@ -446,13 +486,13 @@ fn service_loop(
                         move_len += local_count;
                         req_len += 1;
                         slot.processed_requests += 1;
-                        next_slot = (slot_index + 1) % SHARED_MAX_CLIENTS;
+                        next_slot = (slot_index + 1) % clients;
                         progressed = true;
                     }
                 }
                 offset += 1;
             }
-            if req_len == NN_CPU_BATCH || !progressed {
+            if req_len == batch || !progressed {
                 break;
             }
         }

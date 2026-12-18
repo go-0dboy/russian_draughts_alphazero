@@ -225,6 +225,7 @@ fn run_worker(
     base_seed: u64,
     run_id: String,
     worker_id: u32,
+    inference: String,
 ) -> WorkerSummary {
     let run_dir = replay_root.join(format!("run_{run_id}"));
     let worker_dir = run_dir.join(format!("worker_{worker_id:04}"));
@@ -232,7 +233,7 @@ fn run_worker(
     let meta = format!(
         "format=2\nrun_id={run_id}\nworker_id={worker_id}\nmodel_family=0x{:016x}\nmodel_version={}\n\
          simulations_per_move={simulations}\nmax_plies={max_plies}\nbase_seed=0x{base_seed:016x}\n\
-         seed_schema=logical_game_v2\ninference=shared_cpu\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
+         seed_schema=logical_game_v2\ninference={inference}\ntemperature=1.0\ntemperature_plies=20\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
@@ -371,22 +372,34 @@ fn main() {
     let coalesce_micros: u64 = parse_arg(10, "coalesce_micros", 50);
     if !valid_run_id(&run_id) { panic!("run_id может содержать только A-Z a-z 0-9 - _"); }
     if workers == 0 || services == 0 || services > workers { panic!("требуется 1 <= services <= workers"); }
-    if workers > services * SHARED_MAX_CLIENTS {
-        panic!("на один inference-сервис допускается не более {SHARED_MAX_CLIENTS} worker slots");
-    }
+
 
     let mut weights = vec![0.0f32; NN_WEIGHT_COUNT];
     let header = load_model(&mut File::open(&model_path).expect("cannot open model"), &mut weights)
         .expect("invalid model");
     let backend = best_cpu_backend();
+    let python_device = std::env::var("AZ_TORCH_DEVICE").ok();
+    let backend_batch = if python_device.is_some() {
+        std::env::var("AZ_TORCH_BATCH").unwrap_or_else(|_| "128".into()).parse::<usize>().expect("invalid AZ_TORCH_BATCH")
+    } else { NN_CPU_BATCH };
+    let slot_limit = if python_device.is_some() { russian_draughts_engine::python_inference::GPU_MAX_CLIENTS } else { SHARED_MAX_CLIENTS };
+    assert!(workers <= services * slot_limit, "too many clients per inference service");
+    if python_device.is_some() { assert_eq!(services, 1, "Torch uses one inference service"); }
+    let inference = if let Some(ref device) = python_device {
+        format!("torch_{device}_batch{backend_batch}_coalesce{coalesce_micros}_crc{:08x}", header.weights_crc32)
+    } else { "shared_cpu".to_string() };
     let mut hubs = Vec::with_capacity(services);
     for _ in 0..services {
-        hubs.push(SharedInferenceHub::spawn(
-            weights.clone(),
-            header,
-            backend,
-            SharedInferenceConfig { coalesce_micros },
-        ).expect("cannot start shared inference service"));
+        let hub = if let Some(ref device) = python_device {
+            let python = std::env::var("AZ_PYTHON").unwrap_or_else(|_| "python3".into());
+            let script = std::env::var("AZ_TORCH_SCRIPT").unwrap_or_else(|_| "python/inference_worker.py".into());
+            SharedInferenceHub::spawn_python(&python, std::path::Path::new(&script),
+                std::path::Path::new(&model_path), header, device, workers, backend_batch,
+                SharedInferenceConfig { coalesce_micros })
+        } else {
+            SharedInferenceHub::spawn(weights.clone(), header, backend, SharedInferenceConfig { coalesce_micros })
+        }.expect("cannot start shared inference service");
+        hubs.push(hub);
     }
 
     let run_dir = replay_root.join(format!("run_{run_id}"));
@@ -406,10 +419,11 @@ fn main() {
         let client = hubs[service_index].client(client_slot).expect("invalid inference client slot");
         let replay = replay_root.clone();
         let run = run_id.clone();
+        let inference = inference.clone();
         handles.push(thread::Builder::new()
             .name(format!("rdz-selfplay-{worker}"))
             .spawn(move || run_worker(
-                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32,
+                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32, inference,
             ))
             .expect("cannot spawn self-play worker"));
     }
@@ -441,7 +455,7 @@ fn main() {
     let mut client_calls = 0u64;
     let mut client_wait_nanos = 0u64;
     let mut compute_nanos = 0u64;
-    let mut batch_histogram = [0u64; NN_CPU_BATCH + 1];
+    let mut batch_histogram = [0u64; russian_draughts_engine::python_inference::GPU_MAX_BATCH + 1];
     for hub in &hubs {
         let s = hub.stats();
         backend_batches += s.backend_batches;
@@ -450,13 +464,13 @@ fn main() {
         client_wait_nanos = client_wait_nanos.saturating_add(s.client_wait_nanos);
         compute_nanos = compute_nanos.saturating_add(s.compute_nanos);
         let mut n = 1usize;
-        while n <= NN_CPU_BATCH {
+        while n <= backend_batch {
             batch_histogram[n] += s.batch_histogram[n];
             n += 1;
         }
     }
     let avg_batch = if backend_batches == 0 { 0.0 } else { evaluations as f64 / backend_batches as f64 };
-    let batch_fill = if NN_CPU_BATCH == 0 { 0.0 } else { avg_batch * 100.0 / NN_CPU_BATCH as f64 };
+    let batch_fill = avg_batch * 100.0 / backend_batch as f64;
     let elapsed = started.elapsed().as_secs_f64();
     let completion_rate = if games == 0 { 0.0 } else { total.completed_games as f64 * 100.0 / games as f64 };
     let published_rate = if games == 0 { 0.0 } else { total.published_shards as f64 * 100.0 / games as f64 };
@@ -475,7 +489,7 @@ fn main() {
     println!("  Запрошено игр                  : {games}");
     println!("  Потоков self-play              : {workers}");
     println!("  Сервисов NN                    : {services}");
-    println!("  Вычислительный модуль NN       : {}", backend.name());
+    println!("  Вычислительный модуль NN       : {}", hubs[0].backend_name());
     println!("  Симуляций MCTS на ход          : {simulations}");
     println!("  Максимум ходов в партии        : {max_plies}");
     println!("  Окно объединения NN-запросов   : {coalesce_micros} мкс");
@@ -513,7 +527,7 @@ fn main() {
     println!("  Клиентских вызовов             : {client_calls}");
     println!("  Вычислено NN-позиций           : {evaluations}");
     println!("  Пакетных вычислений NN         : {backend_batches}");
-    println!("  Средний пакет NN               : {avg_batch:.2} из {NN_CPU_BATCH} ({batch_fill:.1}% заполнения)");
+    println!("  Средний пакет NN               : {avg_batch:.2} из {backend_batch} ({batch_fill:.1}% заполнения)");
     if client_calls > 0 {
         println!("  Среднее ожидание запроса       : {:.3} мс", client_wait_nanos as f64 / client_calls as f64 / 1_000_000.0);
     }
@@ -522,7 +536,7 @@ fn main() {
     }
     print!("  Размер пакета -> количество    :");
     let mut n = 1usize;
-    while n <= NN_CPU_BATCH {
+    while n <= backend_batch {
         if batch_histogram[n] != 0 { print!(" {n}:{}", batch_histogram[n]); }
         n += 1;
     }
@@ -556,7 +570,7 @@ fn main() {
     if cache_total != 0 {
         println!("  Кэш NN повторно использовал {:.1}% уже известных оценок в тех играх, для которых доступна статистика поиска.", cache_hit_rate);
     }
-    println!("  Средняя загрузка SIMD-пакета: {batch_fill:.1}%.");
+    println!("  Средняя загрузка пакета NN: {batch_fill:.1}%.");
 
     println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{}}}",
         total.published_shards, total.errors, total.truncated, total.adjudication);
