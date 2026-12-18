@@ -14,6 +14,61 @@ use russian_draughts_engine::{
 };
 
 const BATCH: usize = 8;
+const NODE_CAPACITY: usize = 32768;
+const EDGE_CAPACITY: usize = 262144;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StorageConfig {
+    tt_buckets: usize,
+    eval_buckets: usize,
+    policy_values: usize,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self { tt_buckets: 16384, eval_buckets: 8192, policy_values: 524288 }
+    }
+}
+
+impl StorageConfig {
+    fn from_env() -> Self {
+        fn read(name: &str, default: usize) -> usize {
+            match std::env::var(name) {
+                Ok(value) => value.parse().unwrap_or_else(|_| panic!("invalid {name}: {value}")),
+                Err(std::env::VarError::NotPresent) => default,
+                Err(err) => panic!("invalid {name}: {err}"),
+            }
+        }
+        let d = Self::default();
+        let cfg = Self {
+            tt_buckets: read("AZ_MCTS_TT_BUCKETS", d.tt_buckets),
+            eval_buckets: read("AZ_MCTS_EVAL_BUCKETS", d.eval_buckets),
+            policy_values: read("AZ_MCTS_POLICY_VALUES", d.policy_values),
+        };
+        assert!(cfg.valid(), "invalid MCTS storage capacity: {cfg:?}");
+        cfg
+    }
+
+    fn valid(self) -> bool {
+        (64..=65536).contains(&self.tt_buckets) && self.tt_buckets.is_power_of_two()
+            && (64..=65536).contains(&self.eval_buckets) && self.eval_buckets.is_power_of_two()
+            && (DEFAULT_MOVE_BUFFER_CAPACITY..=russian_draughts_engine::tt::MAX_POLICY_VALUES)
+                .contains(&self.policy_values)
+    }
+
+    fn fixed_bytes(self) -> usize {
+        use std::mem::size_of;
+        NODE_CAPACITY * size_of::<MctsNode>() + EDGE_CAPACITY * size_of::<MctsEdge>()
+            + self.tt_buckets * size_of::<TtBucket>() + self.eval_buckets * size_of::<EvalBucket>()
+            + self.policy_values * size_of::<f32>()
+    }
+
+    fn metadata(self) -> String {
+        format!("tt_buckets={}\neval_buckets={}\npolicy_values={}\nnode_capacity={}\nedge_capacity={}\n",
+            self.tt_buckets, self.eval_buckets, self.policy_values, NODE_CAPACITY, EDGE_CAPACITY)
+    }
+}
+
 
 fn parse_arg<T: std::str::FromStr>(index: usize, name: &str, default: T) -> T {
     match std::env::args().nth(index) {
@@ -182,6 +237,7 @@ struct WorkerSummary {
     eval_cache_hits: u64,
     eval_cache_misses: u64,
     root_edge_visits: u64,
+    storage: russian_draughts_engine::mcts::MctsStorageStats,
 }
 
 impl WorkerSummary {
@@ -224,6 +280,7 @@ fn run_worker(
     run_id: String,
     worker_id: u32,
     inference: String,
+    storage: StorageConfig,
 ) -> WorkerSummary {
     let run_dir = replay_root.join(format!("run_{run_id}"));
     let worker_dir = run_dir.join(format!("worker_{worker_id:04}"));
@@ -237,14 +294,15 @@ fn run_worker(
          root_proof=road_v1\ninterior_adjudication=nn_cutoff_v1\nseed_schema=logical_game_v3\ninference={inference}\ntemperature=1.0\ntemperature_plies={temperature_plies}\nroot_dirichlet_alpha=0.3\nroot_noise_fraction=0.25\n",
         header.model_family, header.model_version,
     );
+    let meta = meta + &storage.metadata();
     ensure_worker_meta(&worker_dir.join("worker.meta"), &meta).expect("cannot create/validate worker.meta");
     let log_path = worker_dir.join("games.tsv");
 
-    let mut nodes = vec![MctsNode::EMPTY; 32768];
-    let mut edges = vec![MctsEdge::EMPTY; 262144];
-    let mut tt = vec![TtBucket::EMPTY; 16384];
-    let mut eval = vec![EvalBucket::EMPTY; 8192];
-    let mut policy_cache = vec![0.0f32; 524288];
+    let mut nodes = vec![MctsNode::EMPTY; NODE_CAPACITY];
+    let mut edges = vec![MctsEdge::EMPTY; EDGE_CAPACITY];
+    let mut tt = vec![TtBucket::EMPTY; storage.tt_buckets];
+    let mut eval = vec![EvalBucket::EMPTY; storage.eval_buckets];
+    let mut policy_cache = vec![0.0f32; storage.policy_values];
     let mut scratch = MctsScratch::new();
     let mut engine = MctsEngine::new(
         &mut nodes, &mut edges, &mut tt, &mut eval, &mut policy_cache, &mut scratch,
@@ -358,6 +416,7 @@ fn run_worker(
     summary.proved = adjudicator.proved;
     summary.proof_nodes = adjudicator.nodes;
     summary.leaf_cutoffs = adjudicator.cutoffs;
+    summary.storage = engine.storage_stats();
     summary
 }
 
@@ -425,6 +484,7 @@ fn main() {
     let workers: usize = parse_arg(8, "workers", 4);
     let services: usize = parse_arg(9, "services", workers.min(2));
     let coalesce_micros: u64 = parse_arg(10, "coalesce_micros", 50);
+    let storage = StorageConfig::from_env();
     if !valid_run_id(&run_id) { panic!("run_id может содержать только A-Z a-z 0-9 - _"); }
     if workers == 0 || services == 0 || services > workers { panic!("требуется 1 <= services <= workers"); }
 
@@ -475,6 +535,7 @@ fn main() {
         .unwrap_or(SelfPlayConfig::default().temperature_plies);
     let meta = format!("engine={}\nrun_id={run_id}\nfamily={:016x}\nversion={}\ncrc={:08x}\nseed={base_seed}\nsims={simulations}\nmax_plies={max_plies}\nworkers={workers}\nservices={services}\ntemperature_plies={temperature}\ninference={inference}\n",
         russian_draughts_engine::ENGINE_VERSION, header.model_family, header.model_version, header.weights_crc32);
+    let meta = meta + &storage.metadata();
     ensure_worker_meta(&run_dir.join("run.meta"), &meta).expect("cannot create/validate run.meta");
     let mut worker_games: Vec<Vec<u64>> = (0..workers).map(|_| Vec::new()).collect();
     if let Some(raw) = diagnostic {
@@ -503,7 +564,7 @@ fn main() {
         handles.push(thread::Builder::new()
             .name(format!("rdz-selfplay-{worker}"))
             .spawn(move || run_worker(
-                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32, inference,
+                client, header, replay, game_ids, simulations, max_plies, base_seed, run, worker as u32, inference, storage,
             ))
             .expect("cannot spawn self-play worker"));
     }
@@ -532,6 +593,7 @@ fn main() {
         total.eval_cache_hits += s.eval_cache_hits;
         total.eval_cache_misses += s.eval_cache_misses;
         total.root_edge_visits += s.root_edge_visits;
+        total.storage.merge(s.storage);
     }
     let mut backend_batches = 0u64;
     let mut evaluations = 0u64;
@@ -601,6 +663,13 @@ fn main() {
     println!("  Поисков                        : {}", total.searches);
     println!("  Успешных симуляций             : {}", total.simulations);
     println!("  Посещений root-рёбер           : {}", total.root_edge_visits);
+    println!("  TT buckets / eval buckets     : {} / {}", storage.tt_buckets, storage.eval_buckets);
+    println!("  Policy values / worker         : {}", storage.policy_values);
+    println!("  Fixed arenas bytes / worker    : {}", storage.fixed_bytes());
+    println!("  Peak used nodes/edges/policy   : {} / {} / {}", total.storage.peak_nodes,
+        total.storage.peak_edges, total.storage.peak_policy_values);
+    println!("  TT/NN replacements, resets     : {} / {} / {}", total.storage.tt_replacements,
+        total.storage.eval_replacements, total.storage.policy_resets);
     println!("  TT: попадания / промахи        : {} / {} ({tt_hit_rate:.1}% попаданий)", total.tt_hits, total.tt_misses);
     println!("  Кэш NN: попадания / промахи    : {} / {} ({cache_hit_rate:.1}% попаданий)", total.eval_cache_hits, total.eval_cache_misses);
     if total.stats_games < games {
@@ -657,9 +726,81 @@ fn main() {
     }
     println!("  Средняя загрузка пакета NN: {batch_fill:.1}%.");
 
-    println!("{{\"games\":{games},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{},\"proved\":{},\"proof_nodes\":{}}}",
-        total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs, total.proved, total.proof_nodes);
+    // Linux VmHWM is per Rust process (all workers, not Python child).
+    let peak_rss_bytes = read_to_string("/proc/self/status").ok().and_then(|status| {
+        status.lines().find_map(|line| {
+            line.strip_prefix("VmHWM:")?.split_whitespace().next()?.parse::<u64>().ok()
+        })
+    }).unwrap_or(0).saturating_mul(1024);
+    println!(concat!("{{\"games\":{},\"published\":{},\"errors\":{},\"truncated\":{},\"adjudication\":{},\"leaf_cutoffs\":{},\"proved\":{},\"proof_nodes\":{},",
+        "\"tt_buckets\":{},\"eval_buckets\":{},\"policy_values\":{},\"fixed_bytes_per_worker\":{},\"rust_peak_rss_bytes\":{},",
+        "\"tt_hits\":{},\"tt_misses\":{},\"eval_cache_hits\":{},\"eval_cache_misses\":{},\"searches\":{},\"simulations\":{},\"root_edge_visits\":{},\"stats_games\":{},",
+        "\"tt_replacements\":{},\"eval_replacements\":{},\"policy_resets\":{},\"peak_nodes\":{},\"peak_edges\":{},\"peak_policy_values\":{}}}"),
+        games, total.published_shards, total.errors, total.truncated, total.adjudication, total.leaf_cutoffs, total.proved, total.proof_nodes,
+        storage.tt_buckets, storage.eval_buckets, storage.policy_values, storage.fixed_bytes(), peak_rss_bytes,
+        total.tt_hits, total.tt_misses, total.eval_cache_hits, total.eval_cache_misses, total.searches, total.simulations, total.root_edge_visits, total.stats_games,
+        total.storage.tt_replacements, total.storage.eval_replacements, total.storage.policy_resets, total.storage.peak_nodes,
+        total.storage.peak_edges, total.storage.peak_policy_values);
     if total.errors > 0 || total.published_shards == 0 {
         std::process::exit(1);
     }
+}
+
+#[test]
+fn storage_capacity_guards_and_parity() {
+    use russian_draughts_engine::{NoAdjudicator, UniformEvaluator, SearchDecision};
+
+    let baseline = StorageConfig::default();
+    let smaller = StorageConfig { tt_buckets: 1024, ..baseline };
+    let larger = StorageConfig { eval_buckets: 32768, ..baseline };
+    let both = StorageConfig { tt_buckets: 1024, eval_buckets: 32768, ..baseline };
+    assert!(smaller.valid() && larger.valid() && both.valid());
+    assert!(!(StorageConfig { tt_buckets: 1000, ..baseline }).valid());
+    assert!(!(StorageConfig { eval_buckets: 0, ..baseline }).valid());
+    assert!(!(StorageConfig { policy_values: 1, ..baseline }).valid());
+    assert!(smaller.fixed_bytes() < baseline.fixed_bytes());
+    assert!(larger.fixed_bytes() > baseline.fixed_bytes());
+
+    // A deterministic independent CPU evaluator: verify root action,
+    // priors, visits and values at the full 800-simulation budget.
+    // Preserve evaluation cache across played moves, as in self-play.
+    fn trace(cfg: StorageConfig) -> Vec<(u64, u32, Vec<(u64,u32,u32,u32)>)> {
+        let mut nodes = vec![MctsNode::EMPTY; NODE_CAPACITY];
+        let mut edges = vec![MctsEdge::EMPTY; EDGE_CAPACITY];
+        let mut tt = vec![TtBucket::EMPTY; cfg.tt_buckets];
+        let mut eval = vec![EvalBucket::EMPTY; cfg.eval_buckets];
+        let mut policy = vec![0.0; cfg.policy_values];
+        let mut scratch = MctsScratch::new();
+        let mut engine = MctsEngine::new(&mut nodes,&mut edges,&mut tt,&mut eval,
+                                         &mut policy,&mut scratch,MctsConfig::default());
+        let mut evaluator = UniformEvaluator;
+        let mut adjudicator = NoAdjudicator;
+        let mut game = Game::initial();
+        let mut result = Vec::new();
+        for _ in 0..4 {
+            engine.reset_search_graph();
+            let search = engine.search(&mut game, &mut evaluator, &mut adjudicator, 800).unwrap();
+            assert!(search.stop_reason.is_none());
+            assert_eq!(search.stats.simulations, 800);
+            let decision = match search.decision {
+                SearchDecision::Move(mv) => mv,
+                _ => panic!("unexpected early terminal/draw claim"),
+            };
+            let root = engine.node(search.root);
+            let edges = (0..root.edge_count as usize).map(|i| {
+                let edge = engine.root_edge(search.root, i).unwrap();
+                (edge.mv.raw(), edge.visits, edge.prior.to_bits(), edge.value_sum.to_bits())
+            }).collect();
+            result.push((decision.raw(), search.root_value.to_bits(), edges));
+            game.play(decision);
+        }
+        let stats = engine.storage_stats();
+        assert!(stats.peak_nodes > 0 && stats.peak_nodes <= NODE_CAPACITY);
+        assert!(stats.peak_edges > 0 && stats.peak_edges <= EDGE_CAPACITY);
+        assert!(stats.peak_policy_values > 0 && stats.peak_policy_values <= cfg.policy_values);
+        result
+    }
+
+    let expected = trace(baseline);
+    for cfg in [smaller, larger, both] { assert_eq!(trace(cfg), expected); }
 }

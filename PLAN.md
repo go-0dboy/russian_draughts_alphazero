@@ -110,6 +110,12 @@ reference. CUDA compact использует device expansion по умолча�
 реальную память и одинаковый budget; не отключать транспозиции без
 отдельного доказательства. Более крупные сети повторно проверить после
 основной оптимизации.
+2.2a: matched 2x2 TT buckets 16384/1024, eval buckets 8192/32768,
+policy 524288 и node/edge capacities фиксированы. Lifetime counters
+evictions, capacity clears, highwater, fixed bytes + Rust RSS.
+Deterministic CPU root parity 800 sims, 4 roots; CUDA parity и три
+matched seed. Скрипт `bench_storage.sh`. Уменьшать арены и менять
+policy capacity только при наличии доказанной необходимости.
 
 | Очередь | Эксперимент | Критерий |
 |---|---|---|

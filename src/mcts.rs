@@ -3,7 +3,7 @@ use crate::game::{
 };
 pub use crate::game::NETWORK_HISTORY;
 use crate::tt::{
-    EvalBucket, EvaluationCache, EvaluationPayload, PolicyArena, PolicyArenaError,
+    EvalBucket, EvaluationCache, EvaluationPayload, InsertResult, PolicyArena, PolicyArenaError,
     TranspositionTable, TtBucket,
 };
 use crate::{generate_moves, Move, DEFAULT_MOVE_BUFFER_CAPACITY};
@@ -903,6 +903,29 @@ impl<'a> BatchSearchWorkspace<'a> {
     }
 }
 
+/// Lifetime storage diagnostics; counters include all attempted games, even
+/// aborted searches. Peaks are per engine/worker, not summed across workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MctsStorageStats {
+    pub tt_replacements: u64,
+    pub eval_replacements: u64,
+    pub policy_resets: u64,
+    pub peak_nodes: usize,
+    pub peak_edges: usize,
+    pub peak_policy_values: usize,
+}
+
+impl MctsStorageStats {
+    pub fn merge(&mut self, other: Self) {
+        self.tt_replacements = self.tt_replacements.saturating_add(other.tt_replacements);
+        self.eval_replacements = self.eval_replacements.saturating_add(other.eval_replacements);
+        self.policy_resets = self.policy_resets.saturating_add(other.policy_resets);
+        self.peak_nodes = self.peak_nodes.max(other.peak_nodes);
+        self.peak_edges = self.peak_edges.max(other.peak_edges);
+        self.peak_policy_values = self.peak_policy_values.max(other.peak_policy_values);
+    }
+}
+
 /// Complete caller-backed MCTS workspace. All large storage is supplied by the
 /// caller as fixed arrays/slices; the engine performs no dynamic allocation.
 pub struct MctsEngine<'a> {
@@ -915,6 +938,7 @@ pub struct MctsEngine<'a> {
     evaluator_epoch: Option<CacheEpoch>,
     adjudicator_epoch: Option<CacheEpoch>,
     rng_state: u64,
+    storage_stats: MctsStorageStats,
 }
 
 impl<'a> MctsEngine<'a> {
@@ -938,6 +962,7 @@ impl<'a> MctsEngine<'a> {
             evaluator_epoch: None,
             adjudicator_epoch: None,
             rng_state: 0xA5A5_0123_DA7A_64E1,
+            storage_stats: MctsStorageStats::default(),
         };
         // Caller-owned arrays may contain data from an older engine instance.
         // Cursors alone are not enough: stale TT NodeIds / policy handles would
@@ -946,9 +971,23 @@ impl<'a> MctsEngine<'a> {
         engine
     }
 
+    /// Includes the current graph and historical peaks before any clear.
+    pub fn storage_stats(&self) -> MctsStorageStats {
+        let mut stats = self.storage_stats;
+        stats.peak_nodes = stats.peak_nodes.max(self.arena.node_len());
+        stats.peak_edges = stats.peak_edges.max(self.arena.edge_len());
+        stats.peak_policy_values = stats.peak_policy_values.max(self.policy_arena.len());
+        stats
+    }
+
+    fn record_storage_peaks(&mut self) {
+        self.storage_stats = self.storage_stats();
+    }
+
     /// Clear all coupled arenas/tables together so no TT or policy handle can
     /// outlive the storage it references.
     pub fn reset(&mut self) {
+        self.record_storage_peaks();
         self.arena.clear();
         self.tt.clear();
         self.eval_cache.clear();
@@ -963,6 +1002,7 @@ impl<'a> MctsEngine<'a> {
     /// based on a fresh simulation budget while expensive model evaluations can
     /// still be reused safely for the same model epoch.
     pub fn reset_search_graph(&mut self) {
+        self.record_storage_peaks();
         self.arena.clear();
         // NodeIds are arena-local and immediately reusable after clear().
         // Bump the TT validity epoch instead of memset-clearing every bucket;
@@ -1943,6 +1983,8 @@ impl<'a> MctsEngine<'a> {
         let handle = match self.policy_arena.alloc_copy(priors) {
             Ok(h) => h,
             Err(PolicyArenaError::CapacityExceeded) => {
+                self.storage_stats.peak_policy_values = self.storage_stats.peak_policy_values.max(self.policy_arena.len());
+                self.storage_stats.policy_resets = self.storage_stats.policy_resets.saturating_add(1);
                 self.eval_cache.clear();
                 self.policy_arena.clear();
                 self.policy_arena
@@ -1951,7 +1993,7 @@ impl<'a> MctsEngine<'a> {
             }
             Err(PolicyArenaError::TooManyMoves) => return Err(SearchError::PolicyArenaTooSmall),
         };
-        self.eval_cache.insert(
+        if self.eval_cache.insert(
             search_hash,
             key,
             EvaluationPayload {
@@ -1960,7 +2002,9 @@ impl<'a> MctsEngine<'a> {
                 loss: wdl.loss,
                 policy_slot: handle,
             },
-        );
+        ) == InsertResult::Replaced {
+            self.storage_stats.eval_replacements = self.storage_stats.eval_replacements.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1977,7 +2021,9 @@ impl<'a> MctsEngine<'a> {
         }
         stats.tt_misses = stats.tt_misses.saturating_add(1);
         let node = self.arena.alloc_node()?;
-        self.tt.insert(hash, key, node, priority);
+        if self.tt.insert(hash, key, node, priority) == InsertResult::Replaced {
+            self.storage_stats.tt_replacements = self.storage_stats.tt_replacements.saturating_add(1);
+        }
         Ok(node)
     }
 
@@ -2325,6 +2371,8 @@ impl<'a> MctsEngine<'a> {
             Err(PolicyArenaError::CapacityExceeded) => {
                 // Policy handles and eval entries are coupled. Clearing both is
                 // correctness-preserving; expanded nodes already own their priors.
+                self.storage_stats.peak_policy_values = self.storage_stats.peak_policy_values.max(self.policy_arena.len());
+                self.storage_stats.policy_resets = self.storage_stats.policy_resets.saturating_add(1);
                 self.eval_cache.clear();
                 self.policy_arena.clear();
                 self.policy_arena
@@ -2333,7 +2381,7 @@ impl<'a> MctsEngine<'a> {
             }
             Err(PolicyArenaError::TooManyMoves) => return Err(SearchError::PolicyArenaTooSmall),
         };
-        self.eval_cache.insert(
+        if self.eval_cache.insert(
             search_hash,
             key,
             EvaluationPayload {
@@ -2342,7 +2390,9 @@ impl<'a> MctsEngine<'a> {
                 loss: wdl.loss,
                 policy_slot: handle,
             },
-        );
+        ) == InsertResult::Replaced {
+            self.storage_stats.eval_replacements = self.storage_stats.eval_replacements.saturating_add(1);
+        }
         Ok(())
     }
 

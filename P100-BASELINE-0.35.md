@@ -357,3 +357,58 @@ Device profile forward 32.889 с (64.26% измеренного времени).
 ориентировочно +119.80%. Переходим к 2.2: размеры TT / NN cache и
 арен, строгий benchmark с hit/miss и памятью. Не менять PUCT, noise,
 temperature, adjudication, формат replay или веса.
+
+## Эксперимент 2.2a: объём TT и NN-кэша
+
+Только размеры caller-owned storage меняются. Текущий TT 16384 buckets
+(65536 entries) при 800 simulations/поз. и исторически очень низкой доле
+попаданий. Проверяем 1024 buckets (4096 entries, 16x меньше);
+не отключаем транспозиции, exact SearchKey, graph generation и
+обработку циклов сохраняем. NN cache 8192 vs 32768 buckets, 4x больше,
+может снизить вытеснения и фактические NN-оценки на позицию.
+Policy arena фиксирована 524288 f32 во всех режимах, пока не измерим
+capacity resets; node/edge capacities 32768/262144 неизменны.
+
+| Режим | TT buckets | Eval buckets | Policy values |
+|---|---:|---:|---:|
+| control | 16384 | 8192 | 524288 |
+| smalltt | 1024 | 8192 | 524288 |
+| largecache | 16384 | 32768 | 524288 |
+| both | 1024 | 32768 | 524288 |
+
+Добавлены validated environment AZ_MCTS_TT_BUCKETS,
+AZ_MCTS_EVAL_BUCKETS, AZ_MCTS_POLICY_VALUES, новые размеры сохраняются
+в worker/run.meta (не продолжать прежний run после смены storage).
+Умолчания старые. Новая lifetime диагностика не влияет на решение:
+TT/NN replacements, policy-capacity resets, пики заполнения node/edge/
+policy arena (max per worker), фиксированные байты 5 буферов на worker,
+Linux VmHWM Rust процесса (не Python child), плюс существующие hit/miss,
+searches/simulations/root visits и stats_games. Counters lifetime
+включают все попытки; hit/miss из SelfPlayResult могут не включать
+adjudication/technical failures. Не сравнивать необработанные totals
+без учёта числа replay/симуляций.
+
+CPU deterministic guard: 800 симуляций, UniformEvaluator, 4 последовательно
+сыгранных root, проверка decision, root value и каждого root edge
+(mv, prior, visits, value_sum) на всех 4 режимах. Не доказательство
+силы, проверка отсутствия регрессии контролируемого случая.
+Проверить также Rust perft, tests, CUDA exact input и network parity.
+
+Три matched seed 20261227–29, 64 games, 32x256, 800 MCTS; фиксированы
+candidate_v2, policy, GPU expand, IPC, temperatures, PUCT. Сравнение
+replay/s, NN-оценок на replay-позицию, hit rates, evictions, RSS,
+capacity errors, доля публикаций. Не принимать снижение TT, если
+теряется существенная доля полезных hits или детерминированная проверка
+не проходит. При необходимости отдельный тест силы. Уменьшение
+node/edge arena или изменение policy capacity — следующий эксперимент
+только при наличии измеренного основания.
+
+```bash
+AZ_BENCH_SEED=20261227 AZ_STORAGE_REPEATS=3 bash bench_storage.sh
+```
+
+Dockerfile.storage экспортирует только Rust binaries после
+deterministic guard; существующий CUDA образ монтируется read-only
+overlay. Без пересборки PyTorch/CUDA. По умолчанию 12 unprofiled
+блоков — все необходимые storage counters уже есть;
+AZ_STORAGE_PROFILE_EVERY=500 добавляет отдельно профилируемые блоки.
