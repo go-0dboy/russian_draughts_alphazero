@@ -100,10 +100,14 @@ impl PythonNetwork {
             packet: Vec::new(), reply: Vec::new() };
         net.exchange(24).map_err(|_| ModelError::Io)?;
         let hello = &net.reply;
-        if &hello[..4] != ipc.magic()
-            || u64::from_le_bytes(hello[4..12].try_into().unwrap()) != header.model_family
-            || u64::from_le_bytes(hello[12..20].try_into().unwrap()) != header.model_version
-            || u32::from_le_bytes(hello[20..24].try_into().unwrap()) != header.weights_crc32 {
+        if &hello[..4] != ipc.magic() {
+            return Err(ModelError::ProtocolMismatch);
+        }
+        if u64::from_le_bytes(hello[4..12].try_into().unwrap()) != header.model_family
+            || u64::from_le_bytes(hello[12..20].try_into().unwrap()) != header.model_version {
+            return Err(ModelError::ModelIdentityMismatch);
+        }
+        if u32::from_le_bytes(hello[20..24].try_into().unwrap()) != header.weights_crc32 {
             return Err(ModelError::ChecksumMismatch);
         }
         Ok(net)
@@ -255,7 +259,7 @@ mod tests {
         let result = PythonNetwork::spawn_with_timeout("sh", &path, Path::new("unused"),
             header(), "cpu", Duration::from_secs(2), Ipc::Compact);
         fs::remove_file(path).unwrap();
-        assert!(matches!(result, Err(ModelError::ChecksumMismatch)));
+        assert!(matches!(result, Err(ModelError::ProtocolMismatch)));
     }
 
     #[test]

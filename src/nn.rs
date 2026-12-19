@@ -44,6 +44,8 @@ pub enum ModelError {
     UnsupportedVersion,
     ArchitectureMismatch,
     CapacityExceeded,
+    ProtocolMismatch,
+    ModelIdentityMismatch,
     ChecksumMismatch,
     NonFiniteWeight,
 }
