@@ -282,7 +282,7 @@ if engine.is_file():
         cmd.remove("--bootstrap")
         cmd[3:3] = ["--grow-at", "3=10x128", "--grow-at", "5=15x128"]
         cmd[-1] = "3"
-        subprocess.run(cmd, check=True, env=env, timeout=180)
+        subprocess.run(cmd, check=True, env=dict(env, AZ_REPLAY_SCAN_WORKERS="2"), timeout=180)
         production = json.loads((root/"auto35/state.json").read_text())
         assert production["latest"] == 3 and production["champion"] == 2
         assert production["performance"]["architecture"] == "10x128"
@@ -292,6 +292,7 @@ if engine.is_file():
                         str(root/"profile"), "--version", "3", "--workers", "2", "--device", "cpu"],
                        env=env, check=True, timeout=180)
         profile = json.loads((root/"profile/summary.json").read_text())
+        assert profile["rdnn_equal"], "CPU serial and parallel updates diverged"
         assert profile["ordered_rows_equal"] and profile["manifests_equal"]
         assert profile["budget"] == production["budget"] and profile["train_batches"] > 0
         match(wide, b, True)

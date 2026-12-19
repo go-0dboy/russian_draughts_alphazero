@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import time
 import copy
 import json
 from replay_scan import scan
@@ -72,8 +73,8 @@ def expand_inputs(items):
     return unique
 
 
-def shard_info(paths, min_source_version: int, replay_window_shards: int):
-    info = scan(paths, min_source_version)
+def shard_info(paths, min_source_version: int, replay_window_shards: int, *, scan_workers=0):
+    info = scan(paths, min_source_version, scan_workers)
     if not info:
         raise SystemExit("no replay shards remain after filtering")
     families = {x[3] for x in info}
@@ -348,7 +349,14 @@ def main():
 
     replay_paths = expand_inputs(args.dataset)
     validate_replay(replay_paths)
-    info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
+    scan_workers = int(os.environ.get("AZ_REPLAY_SCAN_WORKERS", "0"))
+    if not 0 <= scan_workers <= 32:
+        ap.error("AZ_REPLAY_SCAN_WORKERS must be 0..32")
+    started_scan = time.perf_counter()
+    info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards,
+                      scan_workers=scan_workers)
+    print(f"Replay scan: {len(replay_paths)} files, workers={scan_workers}, "
+          f"{time.perf_counter()-started_scan:.3f} s", flush=True)
     prior = set(json.loads(args.prior_games.read_text())) if args.prior_games else set()
     train_info, val_info = split_shards(info, args.val_fraction, args.split_seed, prior)
     print("prior games excluded from validation", len(info)-len(train_info)-len(val_info))

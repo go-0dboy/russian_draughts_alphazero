@@ -67,7 +67,7 @@ def main():
     else:
         command += ["--continue-checkpoint", str(parent)]
 
-    def compare(paths, minimum):
+    def compare(paths, minimum, workers=0):
         report["files"] = len(paths)
         serial = clock("python_serial", scan, paths, minimum)
         parallel = clock("python_parallel", scan, paths, minimum, args.workers)
