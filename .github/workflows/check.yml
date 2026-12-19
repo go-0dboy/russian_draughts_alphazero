@@ -43,6 +43,9 @@ jobs:
           cat /tmp/torch-selfplay.log
           test "$status" = 1
           python -c 'import json; d=json.loads(open("/tmp/torch-selfplay.log").read().splitlines()[-1]); assert d["errors"] == 0 and d["truncated"] == 2 and d["published"] == 0, d'
+          python python/test_research_export.py /tmp/rdnn-architecture
+          AZ_TORCH_DEVICE=cpu cargo run --release --example nn_python_smoke -- /tmp/rdnn-architecture/models/4x64-seed42.rdnn
+          AZ_TORCH_DEVICE=cpu cargo run --release --example nn_python_smoke -- /tmp/rdnn-architecture/models/6x64-seed42.rdnn
           cd python
           python test_inference_codec.py
           python test_policy_normalization.py

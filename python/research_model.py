@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from model import (RussianDraughtsNet, ResidualBlock, INPUT_PLANES, PLAYABLE_CELLS,
-                   VALUE_HIDDEN, POLICY_HIDDEN, initialize_bootstrap)
+                   VALUE_HIDDEN, POLICY_HIDDEN, initialize_bootstrap, SUPPORTED_LAYOUTS)
 
 SPECS = {
     "4x64": (4, 64, False),
@@ -23,7 +23,7 @@ SPECS = {
     "15x128": (15, 128, False),
 }
 DEFAULT_MODELS = ("6x64", "4x64", "6x64-se", "8x64", "8x96", "8x96-se")
-PRODUCTION = {(6,64), (10,128), (15,128)}
+PRODUCTION = set(SUPPORTED_LAYOUTS)
 
 
 class SEBlock(ResidualBlock):
