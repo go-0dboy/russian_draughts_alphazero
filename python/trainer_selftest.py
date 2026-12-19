@@ -288,6 +288,12 @@ if engine.is_file():
         assert production["performance"]["architecture"] == "10x128"
         assert production["champion_sha256"] == interrupted["champion_sha256"]
         wide = root / "auto35/v000003/model.rdnn"
+        subprocess.run([sys.executable, str(repo/"python/profile_generation.py"), str(root),
+                        str(root/"profile"), "--version", "3", "--workers", "2", "--device", "cpu"],
+                       env=env, check=True, timeout=180)
+        profile = json.loads((root/"profile/summary.json").read_text())
+        assert profile["ordered_rows_equal"] and profile["manifests_equal"]
+        assert profile["budget"] == production["budget"] and profile["train_batches"] > 0
         match(wide, b, True)
         short = subprocess.run([engine, wide, root/"wide", "2", "4", "2", "123", "wide", "1", "1", "0"],
                        cwd=repo, env=dict(env, AZ_TORCH_DEVICE="cpu"), capture_output=True, text=True, timeout=120)

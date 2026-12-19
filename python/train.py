@@ -2,9 +2,8 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
-from dataset_format import HEADER_SIZE
+from replay_scan import scan
 from replay_split import window, split_shards, shard_identity, identity_text
 import math
 import os
@@ -17,7 +16,6 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, RandomSampler
 from training_budget import plan
 
-from dataset_format import TrainingShard
 from torch_dataset import MixedReplayDataset, collate_training, collate_training_vector
 from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
 from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
@@ -75,25 +73,7 @@ def expand_inputs(items):
 
 
 def shard_info(paths, min_source_version: int, replay_window_shards: int):
-    info = []
-    for p in paths:
-        path = Path(p)
-        # Full CRC + semantic preflight happens exactly once here.
-        with TrainingShard(path) as shard:
-            if shard.header.model_version < min_source_version:
-                continue
-            if not len(shard) or shard.has_unfinished:
-                raise ValueError(f"empty or unfinished replay: {path}")
-            info.append((
-                path,
-                shard.header.sample_count,
-                shard.header.policy_count,
-                shard.header.model_family,
-                shard.header.model_version,
-                shard.header.payload_crc32,
-                hashlib.sha256(shard._mmap[HEADER_SIZE:]).hexdigest(),
-                shard.trajectory_sha256,
-            ))
+    info = scan(paths, min_source_version)
     if not info:
         raise SystemExit("no replay shards remain after filtering")
     families = {x[3] for x in info}
