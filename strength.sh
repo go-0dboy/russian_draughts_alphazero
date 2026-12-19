@@ -33,6 +33,7 @@ for binary in nn_python_smoke nn_selfplay_shared nn_match rdz_validate; do
 done
 run=(sudo docker run --rm --name az-strength --gpus all --shm-size=1g
   --user "$(id -u):$(id -g)" -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=256
+  -e AZ_REPLAY_SCAN_WORKERS="${AZ_REPLAY_SCAN_WORKERS:-4}"
   -e AZ_TORCH_IPC=compact -e AZ_TORCH_EXPAND=device
   "${mounts[@]}" -v "$snapshot/python:/app/python:ro"
   -v "$out:/data"

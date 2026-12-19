@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import time
 import copy
-import hashlib
 import json
-from dataset_format import HEADER_SIZE
+from replay_scan import scan
 from replay_split import window, split_shards, shard_identity, identity_text
 import math
 import os
@@ -17,7 +17,6 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, RandomSampler
 from training_budget import plan
 
-from dataset_format import TrainingShard
 from torch_dataset import MixedReplayDataset, collate_training, collate_training_vector
 from model import RussianDraughtsNet, initialize_bootstrap, from_parameters, grow_network
 from model_io import network_for_file, MODEL_FAMILY, export_rdnn, load_rdnn
@@ -74,26 +73,8 @@ def expand_inputs(items):
     return unique
 
 
-def shard_info(paths, min_source_version: int, replay_window_shards: int):
-    info = []
-    for p in paths:
-        path = Path(p)
-        # Full CRC + semantic preflight happens exactly once here.
-        with TrainingShard(path) as shard:
-            if shard.header.model_version < min_source_version:
-                continue
-            if not len(shard) or shard.has_unfinished:
-                raise ValueError(f"empty or unfinished replay: {path}")
-            info.append((
-                path,
-                shard.header.sample_count,
-                shard.header.policy_count,
-                shard.header.model_family,
-                shard.header.model_version,
-                shard.header.payload_crc32,
-                hashlib.sha256(shard._mmap[HEADER_SIZE:]).hexdigest(),
-                shard.trajectory_sha256,
-            ))
+def shard_info(paths, min_source_version: int, replay_window_shards: int, *, scan_workers=0):
+    info = scan(paths, min_source_version, scan_workers)
     if not info:
         raise SystemExit("no replay shards remain after filtering")
     families = {x[3] for x in info}
@@ -368,7 +349,14 @@ def main():
 
     replay_paths = expand_inputs(args.dataset)
     validate_replay(replay_paths)
-    info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards)
+    scan_workers = int(os.environ.get("AZ_REPLAY_SCAN_WORKERS", "0"))
+    if not 0 <= scan_workers <= 32:
+        ap.error("AZ_REPLAY_SCAN_WORKERS must be 0..32")
+    started_scan = time.perf_counter()
+    info = shard_info(replay_paths, args.min_source_version, args.replay_window_shards,
+                      scan_workers=scan_workers)
+    print(f"Replay scan: {len(replay_paths)} files, workers={scan_workers}, "
+          f"{time.perf_counter()-started_scan:.3f} s", flush=True)
     prior = set(json.loads(args.prior_games.read_text())) if args.prior_games else set()
     train_info, val_info = split_shards(info, args.val_fraction, args.split_seed, prior)
     print("prior games excluded from validation", len(info)-len(train_info)-len(val_info))
