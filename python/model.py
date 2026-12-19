@@ -11,6 +11,7 @@ RESIDUAL_BLOCKS = 6
 VALUE_HIDDEN = 64
 POLICY_HIDDEN = 64
 POLICY_FEATURES = 360
+SUPPORTED_LAYOUTS = ((4, 64), (6, 64), (10, 128), (15, 128))
 
 PLAYABLE_CELLS = []
 for sq in range(32):
@@ -34,7 +35,7 @@ class ResidualBlock(nn.Module):
 
 
 class RussianDraughtsNet(nn.Module):
-    """Exact-legal-move network. Only the default trunk supports RDNN.
+    """Exact-legal-move network. Whitelisted plain ResNet trunks support RDNN.
 
     The policy head never assumes `from -> to` uniquely identifies a Russian
     draughts move. It scores each generated full move from source/destination,
@@ -43,7 +44,7 @@ class RussianDraughtsNet(nn.Module):
 
     def __init__(self, *, blocks=RESIDUAL_BLOCKS, channels=CHANNELS):
         super().__init__()
-        if (blocks, channels) not in ((6, 64), (10, 128), (15, 128)):
+        if (blocks, channels) not in SUPPORTED_LAYOUTS:
             raise ValueError("unsupported network size")
         self.channels = channels
         self.policy_features = 4 * channels + 104

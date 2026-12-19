@@ -464,3 +464,35 @@ fn cpu_network_batch_size_sequence_does_not_leak_stale_lanes() {
 fn network_workspace_does_not_live_on_thread_stack() {
     assert!(std::mem::size_of::<CpuNetwork<'static>>() < 64 * 1024);
 }
+
+#[test]
+fn compact_layout_validates_exact_payload_capacity_and_legacy_guard() {
+    use russian_draughts_engine::{read_model, load_model, Architecture, ModelError};
+    let count = Architecture::Compact.weights();
+    assert_eq!(count, 346_628);
+    assert_eq!(Architecture::Compact.blocks(), 4);
+    assert_eq!(Architecture::Compact.channels(), 64);
+    // Construct a small valid zero model using the real semantic header.
+    let mut bytes = include_bytes!("../models/bootstrap_a2_v1.rdnn")[..64].to_vec();
+    bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+    bytes[18..20].copy_from_slice(&4u16.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(count as u32).to_le_bytes());
+    bytes.resize(64 + count * 4, 0);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in &bytes[64..] {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    bytes[48..52].copy_from_slice(&(!crc).to_le_bytes());
+    let (header, weights) = read_model(bytes.as_slice()).unwrap();
+    assert_eq!(header.architecture, Architecture::Compact);
+    assert_eq!(weights.len(), count);
+    assert!(CpuNetwork::new(&weights, header).is_ok());
+    let mut short = vec![0.0; count - 1];
+    assert_eq!(load_model(&mut bytes.as_slice(), &mut short), Err(ModelError::CapacityExceeded));
+    assert!(read_model(&bytes[..bytes.len()-1]).is_err());
+    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(read_model(bytes.as_slice()).unwrap_err(), ModelError::ArchitectureMismatch);
+}

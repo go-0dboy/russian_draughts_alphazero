@@ -103,6 +103,8 @@ def tournament(args, home, state, env):
 def cycle(args, home, env):
     data = args.data
     config = {k: v for k, v in vars(args).items() if k not in ("until", "data", "arena", "every", "pairs", "reserve", "prune", "stage_timeout_seconds")}
+    if not args.reset_v2_optimizer:
+        config.pop("reset_v2_optimizer", None)
     state_file = home / "state.json"
     excluded = home / "prior-games.json"
     if state_file.exists():
@@ -230,7 +232,10 @@ def cycle(args, home, env):
             if generation <= v+1:
                 target = scheduled_arch
         cmd += ["--architecture", target]
-        cmd += ["--continue-checkpoint", checkpoint] if checkpoint else ["--init-rdnn", model]
+        if checkpoint and not (v == 2 and args.reset_v2_optimizer):
+            cmd += ["--continue-checkpoint", checkpoint]
+        else:
+            cmd += ["--init-rdnn", model]
         check_space(home, args.reserve)
         started = time.monotonic()
         execute(cmd, log, env, args.stage_timeout_seconds)
@@ -238,6 +243,8 @@ def cycle(args, home, env):
         digest = verify(out, best, v+1)
         info = torch.load(best, map_location="cpu", weights_only=False)
         budget = info["training_budget"]
+        if not budget or budget["source"] != v or budget["ratio"] != args.replay_ratio:
+            raise ValueError("unexpected training budget")
         state.update(parent_sha256=state["sha256"], evaluated=False, performance=dict(
             device=torch.cuda.get_device_name() if args.device == "cuda" else "cpu",
             architecture=info["architecture"], published=published, attempts=args.games, selfplay_seconds=seconds,
@@ -245,8 +252,6 @@ def cycle(args, home, env):
             samples_sec=budget["samples"]/training, loss=info["best_metric"],
             loss_kind="val" if info["val_manifest"] else "train"))
         del info
-        if not budget or budget["source"] != v or budget["ratio"] != args.replay_ratio:
-            raise ValueError("unexpected training budget")
         state["replay_sha256"] = {p: hashes[p] for p in replay}
         state.update(latest=v+1, sha256=digest, checkpoint_sha256=file_sha256(best), replay=replay, budget=budget)
         if state["champion"] is None:
@@ -263,6 +268,7 @@ def cycle(args, home, env):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("data", type=Path)
+    p.add_argument("--reset-v2-optimizer", action="store_true", help="start matched architecture lines with fresh AdamW at v3 only")
     p.add_argument("--architecture", choices=["auto", "6x64", "10x128", "15x128"], default="auto")
     p.add_argument("--grow-at", action="append", default=[], metavar="VERSION=SIZE")
     p.add_argument("--until", type=int, required=True, help="absolute target version")

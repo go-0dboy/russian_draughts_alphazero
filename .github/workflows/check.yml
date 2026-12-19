@@ -7,6 +7,18 @@ on:
 permissions:
   contents: read
 jobs:
+  strength:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          bash -n strength.sh
+          docker build -f Dockerfile.architecture --output type=local,dest=/tmp/az-bin .
+          for binary in nn_match nn_python_smoke nn_selfplay_shared rdz_validate; do
+            test -x "/tmp/az-bin/$binary"
+          done
+          docker run --rm -v "/tmp/az-bin/nn_match:/usr/local/bin/nn_match:ro" -v "$PWD/models:/models:ro" python:3.12-slim-bookworm nn_match /models/bootstrap_a2_v1.rdnn /models/bootstrap_a2_v1.rdnn 8 1 4 123 1
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -43,6 +55,9 @@ jobs:
           cat /tmp/torch-selfplay.log
           test "$status" = 1
           python -c 'import json; d=json.loads(open("/tmp/torch-selfplay.log").read().splitlines()[-1]); assert d["errors"] == 0 and d["truncated"] == 2 and d["published"] == 0, d'
+          python python/test_research_export.py /tmp/rdnn-architecture
+          AZ_TORCH_DEVICE=cpu cargo run --release --example nn_python_smoke -- /tmp/rdnn-architecture/models/4x64-seed42.rdnn
+          AZ_TORCH_DEVICE=cpu cargo run --release --example nn_python_smoke -- /tmp/rdnn-architecture/models/6x64-seed42.rdnn
           cd python
           python test_inference_codec.py
           python test_policy_normalization.py

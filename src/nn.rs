@@ -44,6 +44,8 @@ pub enum ModelError {
     UnsupportedVersion,
     ArchitectureMismatch,
     CapacityExceeded,
+    ProtocolMismatch,
+    ModelIdentityMismatch,
     ChecksumMismatch,
     NonFiniteWeight,
 }
@@ -95,9 +97,6 @@ pub fn load_model<R: Read>(
     reader: &mut R,
     weights: &mut [f32],
 ) -> Result<ModelHeader, ModelError> {
-    if weights.len() < NN_WEIGHT_COUNT {
-        return Err(ModelError::CapacityExceeded);
-    }
     let mut header = [0u8; NN_MODEL_HEADER_SIZE as usize];
     reader.read_exact(&mut header).map_err(|_| ModelError::Io)?;
     if &header[0..8] != NN_MODEL_MAGIC.as_slice() {
@@ -1019,17 +1018,19 @@ macro_rules! layout {
         }
     };
 }
+layout!(compact, 4, 64);
 layout!(small, 6, 64);
 layout!(medium, 10, 128);
 layout!(large, 15, 128);
 pub use small::{NN_WEIGHT_COUNT, NN_POLICY_FEATURES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Architecture { Small, Medium, Large }
+pub enum Architecture { Compact, Small, Medium, Large }
 
 impl Architecture {
     fn parse(header: &[u8]) -> Result<Self, ModelError> {
         match (take_u16(header, 8), take_u16(header, 18), take_u16(header, 16)) {
+            (2, 4, 64) => Ok(Self::Compact),
             (1 | 2, 6, 64) => Ok(Self::Small),
             (2, 10, 128) => Ok(Self::Medium),
             (2, 15, 128) => Ok(Self::Large),
@@ -1037,13 +1038,14 @@ impl Architecture {
         }
     }
     pub const fn channels(self) -> usize {
-        match self { Self::Small => 64, _ => 128 }
+        match self { Self::Compact | Self::Small => 64, _ => 128 }
     }
     pub const fn blocks(self) -> usize {
-        match self { Self::Small => 6, Self::Medium => 10, Self::Large => 15 }
+        match self { Self::Compact => 4, Self::Small => 6, Self::Medium => 10, Self::Large => 15 }
     }
     pub const fn weights(self) -> usize {
         match self {
+            Self::Compact => compact::NN_WEIGHT_COUNT,
             Self::Small => small::NN_WEIGHT_COUNT,
             Self::Medium => medium::NN_WEIGHT_COUNT,
             Self::Large => large::NN_WEIGHT_COUNT,
@@ -1065,6 +1067,7 @@ pub fn read_model<R: Read>(reader: R) -> Result<(ModelHeader, Vec<f32>), ModelEr
 }
 
 pub enum CpuNetwork<'a> {
+    Compact(compact::CpuNetwork<'a>),
     Small(small::CpuNetwork<'a>),
     Medium(medium::CpuNetwork<'a>),
     Large(large::CpuNetwork<'a>),
@@ -1073,6 +1076,7 @@ pub enum CpuNetwork<'a> {
 macro_rules! dispatch {
     ($net:expr, $method:ident $(, $arg:expr)*) => {
         match $net {
+            Self::Compact(n) => n.$method($($arg),*),
             Self::Small(n) => n.$method($($arg),*),
             Self::Medium(n) => n.$method($($arg),*),
             Self::Large(n) => n.$method($($arg),*),
@@ -1087,6 +1091,7 @@ impl<'a> CpuNetwork<'a> {
 
     pub fn new_with_backend(weights: &'a [f32], h: ModelHeader, b: CpuBackendKind) -> Result<Self, ModelError> {
         match h.architecture {
+            Architecture::Compact => compact::CpuNetwork::new_with_backend(weights, h, b).map(Self::Compact),
             Architecture::Small => small::CpuNetwork::new_with_backend(weights, h, b).map(Self::Small),
             Architecture::Medium => medium::CpuNetwork::new_with_backend(weights, h, b).map(Self::Medium),
             Architecture::Large => large::CpuNetwork::new_with_backend(weights, h, b).map(Self::Large),
