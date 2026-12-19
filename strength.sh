@@ -21,7 +21,11 @@ sudo docker image inspect "$image" >/dev/null
 mkdir -p "$out/auto35"
 run=(sudo docker run --rm --name az-strength --gpus all --shm-size=1g
   --user "$(id -u):$(id -g)" -e AZ_TORCH_DEVICE=cuda -e AZ_TORCH_BATCH=256
-  -v "$PWD/python:/app/python:ro" -v "$out:/data" -v "$data/models:/data/models:ro" -v "$data/checkpoints:/data/checkpoints:ro"\n  -v "$data/replay:/data/replay:ro" "$image")
+  -v "$PWD/python:/app/python:ro"
+  -v "$out:/data"
+  -v "$data/models:/data/models:ro"
+  -v "$data/checkpoints:/data/checkpoints:ro"
+  -v "$data/replay:/data/replay:ro" "$image")
 "${run[@]}" python python/server_check.py /data
 "${run[@]}" nn_python_smoke /data/models/candidate_v2.rdnn
 "${run[@]}" python -u python/auto_train.py /data --architecture "$arch" --until "$until" \
