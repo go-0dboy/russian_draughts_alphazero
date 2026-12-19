@@ -196,9 +196,10 @@ def cycle(args, home, env):
                 finally:
                     if tmp.exists():
                         shutil.rmtree(tmp)
-            elif fingerprint(part) != json.loads((part/"summary.json").read_text())["sha256"]:
-                raise ValueError(f"replay chunk changed: {part}")
-            summary = json.loads((part / "summary.json").read_text())
+            else:
+                summary = json.loads((part / "summary.json").read_text())
+                if fingerprint(part) != summary["sha256"]:
+                    raise ValueError(f"replay chunk changed: {part}")
             if (summary.get("parent_sha256") != state["sha256"] or summary.get("offset") != offset
                     or summary["games"] != count or summary["errors"] or summary["published"] < count*args.minimum):
                 raise ValueError("replay chunk does not match generation")

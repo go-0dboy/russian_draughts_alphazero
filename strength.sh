@@ -23,6 +23,7 @@ revision=$(git rev-parse HEAD)
 snapshot=$(mktemp -d)
 trap 'rm -rf -- "$snapshot"' EXIT
 git archive "$revision" Cargo.toml src examples python Dockerfile.architecture | tar -x -C "$snapshot"
+mkdir "$snapshot/bin"
 sudo docker build -f "$snapshot/Dockerfile.architecture" --output "type=local,dest=$snapshot/bin" "$snapshot"
 echo "Rust + Python: $revision"
 mounts=()

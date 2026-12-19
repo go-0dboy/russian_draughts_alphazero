@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: |
-          bash -n strength.sh
+          bash tests/strength.sh
           docker build -f Dockerfile.architecture --output type=local,dest=/tmp/az-bin .
           for binary in nn_match nn_python_smoke nn_selfplay_shared rdz_validate; do
             test -x "/tmp/az-bin/$binary"
